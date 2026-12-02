@@ -165,6 +165,7 @@ def register_routes(app: Flask) -> None:
     from backend.api.admin_devices import bp as admin_devices_bp
     from backend.api.audit_logs import bp as audit_logs_bp
     from backend.api.auth import bp as auth_bp
+    from backend.api.chat_relations import bp as chat_relations_bp
     from backend.api.contacts import bp as contacts_bp
     from backend.api.conversations import bp as conversations_bp
     from backend.api.devices import bp as devices_bp
@@ -185,6 +186,7 @@ def register_routes(app: Flask) -> None:
     app.register_blueprint(accounts_bp)
     app.register_blueprint(admin_devices_bp)
     app.register_blueprint(audit_logs_bp)
+    app.register_blueprint(chat_relations_bp)
     app.register_blueprint(messages_bp)
     app.register_blueprint(conversations_bp)
     app.register_blueprint(contacts_bp)

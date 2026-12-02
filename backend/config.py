@@ -27,6 +27,11 @@ DATABASE_URL = _pick_database_url()
 # 中间方
 MIDDLE_BASE_URL = os.getenv("MIDDLE_BASE_URL", "")
 
+# CRM 系统（备货系统）三方客户关联接口基址
+# 接口路径前缀：POST /new/api/chat/relations/bind 等
+BEIHUO_BASE_URL = "https://x.fsbbr.net"
+BEIHUO_TIMEOUT = int(os.getenv("BEIHUO_TIMEOUT", "8"))
+
 # 快捷报价服务（对接契约见 docs/quick-quote-api.md）：
 # - 基址实测仅 HTTP 可用（HTTPS 证书 hostname 不匹配）
 # - openid 服务方独立签发，与中间方设备 openid 不通用，不设代码默认值，必须 .env 配置 QQ_OPENID

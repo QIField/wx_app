@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CRM客户关联 · 聊天系统原型</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <!-- Lucide Icons (CDN) -->
+  <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+</head>
+<body>
+  <div class="frame">
+    <!-- ===== App Shell · 顶栏 ===== -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">微</span>
+        <div class="brand-text">
+          <span class="name">微信客服工作台</span>
+          <span class="sub num">WX-DESK · CRM关联原型</span>
+        </div>
+      </div>
+      <div class="right">
+        <span class="env-chip">三方客户关联 v2</span>
+        <span class="status"><span class="dot"></span>接口就绪（mock）</span>
+      </div>
+    </header>
+
+    <div class="layout">
+      <!-- ===== 左栏 · 通讯录 ===== -->
+      <aside class="col-side">
+        <div class="contacts">
+          <div class="head">
+            <span class="title">通讯录</span>
+            <span class="path num">CONTACTS</span>
+          </div>
+
+          <div class="tabs">
+            <button class="tab on" data-tab="friends" type="button">
+              好友 <em class="num" id="cnt-friends">-</em>
+            </button>
+          </div>
+
+          <div class="search">
+            <span class="ic"><i data-lucide="search"></i></span>
+            <input id="q" type="text" placeholder="搜索好友" autocomplete="off" />
+          </div>
+
+          <div class="scroll" id="list"></div>
+
+          <div class="footnote" style="text-align:center;font-size:10px;color:var(--c-border-strong);padding:8px 0;border-top:1px solid var(--c-border);">
+            原型演示 · 点击好友查看 CRM 客户关联
+          </div>
+        </div>
+      </aside>
+
+      <!-- ===== 中栏 · 详情 ===== -->
+      <main class="col-main" id="detail">
+        <!-- 动态渲染 -->
+      </main>
+    </div>
+  </div>
+
+  <!-- ===== Modal · 绑定 CRM 客户弹窗 ===== -->
+  <div class="modal-mask" id="bind-modal" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <div class="modal-title">
+          <span class="ic"><i data-lucide="link-2"></i></span>
+          搜索并绑定 CRM 客户
+        </div>
+        <button class="modal-close" id="bind-modal-close" title="关闭" type="button">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="modal-search">
+          <span class="ic"><i data-lucide="search"></i></span>
+          <input id="partner-search" type="text" placeholder="输入客户名称 / 简称 / 联系人 / 电话 / ID 搜索…" autocomplete="off" />
+        </div>
+        <div class="search-hint">
+          <span class="ic"><i data-lucide="info"></i></span>
+          可搜索：全名、简称、联系人、电话片段、ID 或区域
+        </div>
+
+        <div class="partner-list" id="partner-list">
+          <!-- 动态渲染搜索结果 -->
+          <div class="partner-empty">
+            <div class="ic" style="display:inline-flex;"><i data-lucide="users"></i></div>
+            <div>输入关键词搜索 CRM 客户</div>
+          </div>
+        </div>
+
+        <!-- 绑定备注（选中后显示） -->
+        <div class="bind-remark-row" id="remark-row" hidden>
+          <label><span class="ic"><i data-lucide="message-square-plus"></i></span> 绑定备注（可选）</label>
+          <input id="bind-remark" type="text" placeholder="例如：老板微信、采购负责人、财务对接…" maxlength="100" />
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button class="btn ghost" id="bind-cancel" type="button">取消</button>
+        <button class="btn primary" id="bind-confirm" disabled type="button">
+          <span class="ic"><i data-lucide="check"></i></span>
+          确认绑定
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== Confirm Modal · 解绑确认 ===== -->
+  <div class="modal-mask" id="confirm-modal" hidden>
+    <div class="modal confirm-modal">
+      <div class="modal-head">
+        <div class="modal-title">
+          <span class="ic" style="color:var(--c-danger);"><i data-lucide="alert-triangle"></i></span>
+          确认解绑
+        </div>
+        <button class="modal-close" id="confirm-modal-close" title="关闭" type="button">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="confirm-text">
+          确定要将当前微信用户与 CRM 客户 <strong id="confirm-partner-name"></strong> 的关联解除吗？
+        </div>
+        <div class="confirm-hint">
+          <span class="ic" style="display:inline-flex;margin-right:3px;vertical-align:middle;"><i data-lucide="alert-circle"></i></span>
+          解绑后该关联将立即失效，下次对话系统不会自动聚合该 CRM 客户的三方画像。
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button class="btn ghost" id="confirm-cancel" type="button">取消</button>
+        <button class="btn primary" id="confirm-ok" style="background:var(--c-danger);border-color:var(--c-danger);" type="button">
+          <span class="ic"><i data-lucide="unlink"></i></span>
+          确认解绑
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="./mock.js"></script>
+  <script src="./api.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

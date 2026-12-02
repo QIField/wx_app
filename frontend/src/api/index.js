@@ -219,6 +219,24 @@ export const fetchMemberRemarkConfig = (contactId, memberAlias) =>
 export const saveMemberRemarkConfig = (contactId, memberAlias, payload) =>
   http.put(`/groups/${contactId}/members/${memberAlias}/remark-config`, payload)
 
+/* ===== CRM 客户关联（三方客户关联 v2 · wx_app 代理层） ===== */
+
+/** 查询已绑定 CRM 客户：GET /api/chat-relations?row_id=N  正数=contact表id / 负数=conversation补集id */
+export const fetchChatRelations = (rowId) =>
+  http.get('/chat-relations', { params: { row_id: rowId } })
+
+/** 建立绑定：POST /api/chat-relations/bind { row_id, partner_id, bind_remark? } */
+export const bindChatRelation = (payload) =>
+  http.post('/chat-relations/bind', payload)
+
+/** 解绑：POST /api/chat-relations/unbind { row_id, partner_id } */
+export const unbindChatRelation = (payload) =>
+  http.post('/chat-relations/unbind', payload)
+
+/** CRM 客户搜索：GET /api/chat-relations/partners/search?keyword=xxx */
+export const searchPartners = (keyword, limit = 20) =>
+  http.get('/chat-relations/partners/search', { params: { keyword, limit } })
+
 /* ===== 报价处理台（阶段 6） ===== */
 
 /** 询价列表：{status: 0-4, conversation_id, page, limit} 可选，id 倒序。 */

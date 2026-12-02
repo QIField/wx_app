@@ -1,12 +1,15 @@
 <script setup>
-/** 联系人/群聊详情卡：账号信息 + 统一备注编辑器（业务自建）+ 发消息入口。 */
-import { computed, onUnmounted, ref } from 'vue'
+/** 联系人/群聊详情卡：账号信息 + 统一备注编辑器 + CRM客户关联 + 发消息入口。 */
+import { computed, onUnmounted, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Loading, Plus } from '@element-plus/icons-vue'
 import { useContactsStore } from '../stores/contacts'
 import { useChatStore } from '../stores/chat'
 import { displayNameOf, fmtTime, nameResolved } from '../utils/format'
-import { fetchRemarkConfig, saveRemarkConfig } from '../api'
+import { fetchRemarkConfig, saveRemarkConfig, fetchChatRelations, unbindChatRelation } from '../api'
 import ContactAvatar from './ContactAvatar.vue'
 import RemarkEditor from './RemarkEditor.vue'
+import PartnerBindDialog from './PartnerBindDialog.vue'
 
 const emit = defineEmits(['enter-chat'])
 const contacts = useContactsStore()
@@ -17,6 +20,76 @@ const typeName = computed(() => (contact.value?.chat_type === 2 ? '群聊' : '�
 const hint = ref('')
 let hintTimer = null
 onUnmounted(() => clearTimeout(hintTimer))
+
+/** CRM 客户关联区状态 */
+const bindings = ref([])
+const bindingsLoading = ref(false)
+const bindingsError = ref('')
+const showBindDialog = ref(false)
+const unbindingPartner = ref(null)  // { partner_id, fullname }
+
+/** 加载当前联系人已绑定的 CRM 客户 */
+async function loadBindings() {
+  if (!contact.value) { bindings.value = []; return }
+  // 群聊暂不支持 CRM 绑定（绑定锚点是个人 openid）
+  if (contact.value.chat_type === 2) { bindings.value = []; return }
+  bindingsLoading.value = true
+  bindingsError.value = ''
+  try {
+    const data = await fetchChatRelations(contact.value.id)
+    bindings.value = data?.list || []
+  } catch (e) {
+    bindingsError.value = e.message || '加载失败'
+    bindings.value = []
+  } finally {
+    bindingsLoading.value = false
+  }
+}
+
+/** 切换联系人自动重拉绑定 */
+watch(
+  () => contact.value?.id,
+  () => { if (contact.value) loadBindings() },
+)
+
+function onBound() {
+  showBindDialog.value = false
+  loadBindings()
+}
+
+async function doUnbind() {
+  const p = unbindingPartner.value
+  if (!p || !contact.value) return
+  try {
+    await unbindChatRelation({
+      row_id: contact.value.id,
+      partner_id: p.partner_id,
+    })
+    ElMessage.success('已解绑')
+    unbindingPartner.value = null
+    loadBindings()
+  } catch (e) {
+    ElMessage.error(e.message || '解绑失败')
+  }
+}
+
+function confirmUnbind(p) {
+  ElMessageBox.confirm(
+    `确定要解除当前微信用户与 CRM 客户「${p.fullname}」的关联吗？`,
+    '确认解绑',
+    {
+      confirmButtonText: '确认解绑',
+      cancelButtonText: '取消',
+      type: 'warning',
+      confirmButtonClass: 'el-button--danger',
+    },
+  )
+    .then(() => {
+      unbindingPartner.value = p
+      doUnbind()
+    })
+    .catch(() => {})
+}
 
 /** 备注保存后：同时 patch contacts + chatStore 里的 name
  *  —— displayNameOf(item) 统一读 item.name，改这一处全局响应：
@@ -81,6 +154,57 @@ async function enterChat() {
         @saved="onRemarkSaved"
       />
 
+      <!-- CRM 客户关联区（M:N 三方客户关联 v2） -->
+      <div v-if="contact.chat_type !== 2" class="crm-section">
+        <div class="crm-head">
+          <div class="crm-title">
+            <span>CRM 客户关联</span>
+            <span class="crm-tag num">{{ bindingsLoading ? '…' : (bindings.length || '0') }} 个已绑定</span>
+          </div>
+          <el-button size="small" type="primary" @click="showBindDialog = true">
+            <el-icon style="margin-right:4px;"><Plus /></el-icon>
+            绑定客户
+          </el-button>
+        </div>
+
+        <!-- 加载态 -->
+        <div v-if="bindingsLoading" class="crm-state">
+          <el-icon class="is-loading" :size="14"><Loading /></el-icon>
+          <span>正在查询已绑定的 CRM 客户…</span>
+        </div>
+
+        <!-- 错误态 -->
+        <div v-else-if="bindingsError" class="crm-state crm-error">
+          <span>{{ bindingsError }}</span>
+        </div>
+
+        <!-- 空态 -->
+        <div v-else-if="!bindings.length" class="crm-empty">
+          当前微信用户尚未关联任何 CRM 客户
+        </div>
+
+        <!-- 已绑定列表 -->
+        <div v-else class="crm-list">
+          <div v-for="b in bindings" :key="b.partner_id" class="crm-item">
+            <div class="crm-item-ava">{{ (b.fullname || '?')[0] }}</div>
+            <div class="crm-item-main">
+              <div class="crm-item-name">{{ b.fullname }}</div>
+              <div class="crm-item-meta">
+                <span class="lvl-tag" :class="{vip: b.level_name?.includes('VIP'), a: b.level_name?.startsWith('A'), b: b.level_name?.startsWith('B')}">{{ b.level_name || '普通' }}</span>
+                <span v-if="b.region">· {{ b.region }}</span>
+                <span>· ID <span class="num">{{ b.partner_id }}</span></span>
+              </div>
+              <div v-if="b.bind_remark" class="crm-item-remark">📝 {{ b.bind_remark }}</div>
+              <div class="crm-item-time">绑定于 {{ b.bind_time }}</div>
+            </div>
+            <el-button size="small" text type="danger" @click="confirmUnbind(b)">解绑</el-button>
+          </div>
+        </div>
+      </div>
+      <div v-else class="crm-section crm-disabled">
+        <div class="crm-disabled-text">群聊暂不支持 CRM 客户关联</div>
+      </div>
+
       <div class="d-actions">
         <el-button type="primary" size="small" :loading="opening" @click="enterChat">发消息</el-button>
         <span v-if="hint" class="hint">{{ hint }}</span>
@@ -94,6 +218,15 @@ async function enterChat() {
       <p>在左侧选择好友或群聊查看资料</p>
       <p class="kbd-tip">按 <kbd>/</kbd> 快速搜索联系人</p>
     </div>
+
+    <!-- 绑定 CRM 客户弹窗 -->
+    <PartnerBindDialog
+      v-if="showBindDialog"
+      :contact-id="contact?.id"
+      :bound-list="bindings"
+      @close="showBindDialog = false"
+      @bound="onBound"
+    />
   </div>
 </template>
 
@@ -166,4 +299,90 @@ async function enterChat() {
   padding: 0 5px; color: var(--c-text-sub);
   background: #f8fafd;
 }
+
+/* ===== CRM 客户关联区 ===== */
+.crm-section {
+  margin: 4px 20px 0;
+  padding: 10px 12px;
+  background: #fafbfd;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-md);
+}
+.crm-disabled {
+  background: #f4f6fa;
+  text-align: center;
+}
+.crm-disabled-text {
+  font-size: 11px; color: var(--c-text-sub); padding: 8px 0;
+}
+
+.crm-head {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-bottom: 8px;
+}
+.crm-title {
+  font-size: 12.5px; font-weight: 600;
+  display: flex; align-items: center; gap: 8px;
+}
+.crm-tag {
+  font-size: 11px; line-height: 18px; padding: 0 7px;
+  background: var(--c-primary-soft); color: var(--c-primary-deep);
+  border-radius: 9px; border: 1px solid #b9d0ff;
+}
+
+.crm-state {
+  display: flex; align-items: center; gap: 6px;
+  padding: 12px; text-align: center;
+  font-size: 12px; color: var(--c-text-sub);
+}
+.crm-error { color: var(--c-danger); }
+
+.crm-empty {
+  padding: 14px; text-align: center;
+  font-size: 12px; color: var(--c-text-sub);
+  background: #fff; border: 1px dashed var(--c-border); border-radius: var(--r-sm);
+}
+
+.crm-list { display: flex; flex-direction: column; gap: 6px; }
+.crm-item {
+  display: flex; gap: 10px; align-items: center;
+  padding: 8px 10px;
+  background: #fff; border: 1px solid var(--c-border); border-radius: var(--r-sm);
+  transition: border-color 0.15s;
+}
+.crm-item:hover { border-color: var(--c-primary); }
+
+.crm-item-ava {
+  width: 32px; height: 32px; flex-shrink: 0;
+  border-radius: var(--r-sm);
+  background: var(--c-warn); color: #fff;
+  font-size: 13px; font-weight: 600;
+  display: flex; align-items: center; justify-content: center;
+}
+.crm-item-main { flex: 1; min-width: 0; }
+.crm-item-name {
+  font-size: 12.5px; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.crm-item-meta {
+  margin-top: 2px;
+  font-size: 11px; color: var(--c-text-sub);
+}
+.crm-item-remark {
+  margin-top: 3px;
+  font-size: 11px; color: var(--c-warn);
+}
+.crm-item-time {
+  margin-top: 2px;
+  font-size: 10.5px; color: var(--c-text-sub);
+}
+
+.lvl-tag {
+  display: inline-block; font-size: 10px; line-height: 16px; padding: 0 6px;
+  border-radius: 3px; font-weight: 600;
+  background: #f4f6fa; color: var(--c-text-sub); border: 1px solid var(--c-border);
+}
+.lvl-tag.vip { background: #fff3e6; color: #b35c00; border-color: #ffcf99; }
+.lvl-tag.a { background: #fff7d6; color: #8a6d00; border-color: #ffe07a; }
+.lvl-tag.b { background: #e8f7ee; color: #1a7f4b; border-color: #b5e3c9; }
 </style>
