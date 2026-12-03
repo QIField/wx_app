@@ -221,12 +221,13 @@ def test_send_without_text_rejected(client, send_spy):
     assert row.status == QuoteInquiry.ST_PENDING
 
 
-def test_send_conflict_when_sent(client, send_spy):
-    """重复发送拒绝：已报价（sent）409。"""
+def test_resent_when_already_sent(client, send_spy):
+    """已报价询价可重发（允许改价后重新下发），不再拒绝 409。"""
     conv = make_conv("dev01", "group1")
     row = make_priced(conv, status=QuoteInquiry.ST_SENT)
-    assert client.post(f"/api/quote/inquiries/{row.id}/send").status_code == 409
-    assert send_spy["text"] == []
+    resp = client.post(f"/api/quote/inquiries/{row.id}/send")
+    assert resp.status_code == 200
+    assert len(send_spy["text"]) >= 1  # 重发触发下发
 
 
 def test_send_hidden_for_other_device(client, send_spy):

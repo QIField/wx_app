@@ -12,6 +12,7 @@ price_json 为阶段 4 回写的报价卡（契约 A r 结构 + pricing 块）�
 """
 from flask import Blueprint, g, jsonify, request
 
+from backend import qq_client
 from backend.config import SEND_ENABLED
 from backend.extensions import db
 from backend.models.conversation import Conversation
@@ -20,7 +21,7 @@ from backend.services import anonymize, quote_sender
 from backend.services.auth import require_role
 from backend.services.devices import user_openids
 from backend.services.quote_dispatch import notify_inquiry
-from backend.services.quote_pricing import rebuild_quote_text, rebuild_quote_text_with_override
+from backend.services.quote_pricing import rebuild_quote_text, rebuild_quote_text_with_override, _quote_text
 
 bp = Blueprint("quote_inquiry", __name__)
 
@@ -101,62 +102,166 @@ def get_inquiry(inquiry_id):
 @bp.post("/api/quote/inquiries/<int:inquiry_id>/override")
 @require_role()
 def save_override(inquiry_id):
-    """保存行内改价覆盖（详情页表格改价 debounce 自动调）。
-    body.items 为 [{oe, final_price}]；按 oe 合并到 price_json.pricing.items，
-    同时写 override_pricing 存原始覆盖。已发报价后允许继续改价（重新发一次会用覆盖）。
+    """保存行内改价覆盖（详情页改价 debounce 自动调）。
+
+    body 可以同时传两种覆盖：
+      - items: [{oe, final_price}]          — 顶层 item.final_price 覆盖（单卡顶栏改价）
+      - child_overrides: [{oe, brand_name?, retail_price}] — child 级开思价改价
+        后端收到后会：更新 child.retail_price → 重算 sell_price/rate → 重建话术。
+
+    两种覆盖可同时传，后端会先应用 child_overrides（影响 child 级），
+    再应用 items（影响顶层 final_price），最后重建话术落库。
     """
     row = _visible_inquiry(inquiry_id)
     if row is None:
         return jsonify(code=404, msg="询价不存在或无权限"), 404
     body = request.get_json(silent=True) or {}
-    items = body.get("items")
-    if not isinstance(items, list) or not items:
-        return jsonify(code=400, msg="items 必须是非空数组"), 400
-    # 校验每条
-    cleaned = []
-    for it in items:
-        oe = str(it.get("oe") or "").strip()
-        fp = it.get("final_price")
-        if not oe:
-            continue
-        try:
-            fp = round(float(fp), 2)
-            if fp <= 0:
-                continue
-        except (TypeError, ValueError):
-            continue
-        cleaned.append({"oe": oe, "final_price": f"{fp:.2f}"})
-    if not cleaned:
-        return jsonify(code=400, msg="没有有效改价项"), 400
-
-    # 1. 存 override_pricing（原始覆盖，方便 send 时重建话术）
-    row.override_pricing = {"items": cleaned}
-
-    # 2. merge 到 price_json.pricing.items（前端拉详情/列表都能看到合并后的）
     r = dict(row.price_json or {})
     pricing = dict(r.get("pricing") or {})
+    rate = pricing.get("rate") or 1.0
     pitems = list(pricing.get("items") or [])
-    if pitems:
-        by_oe = {x["oe"]: x for x in cleaned}
-        merged_total = 0.0
-        for i, it in enumerate(pitems):
-            oe = it.get("oe")
-            if oe in by_oe:
-                pitems[i] = {**it, "final_price": by_oe[oe]["final_price"]}
+
+    has_child = _apply_child_overrides(pitems, body.get("child_overrides") or [], rate)
+
+    # 顶层 item final_price 覆盖（兼容旧调用 + 汇总联动）
+    items = body.get("items")
+    cleaned = []
+    if isinstance(items, list):
+        for it in items:
+            oe = str(it.get("oe") or "").strip()
+            fp = it.get("final_price")
+            if not oe:
+                continue
             try:
-                merged_total += float(pitems[i].get("final_price") or 0)
+                fp = round(float(fp), 2)
+                if fp <= 0:
+                    continue
             except (TypeError, ValueError):
-                pass
-        pricing["items"] = pitems
-        if merged_total > 0:
-            pricing["final_price"] = f"{round(merged_total, 2):.2f}"
-        r["pricing"] = pricing
-        row.price_json = r
+                continue
+            cleaned.append({"oe": oe, "final_price": f"{fp:.2f}"})
+        if cleaned and pitems:
+            by_oe = {x["oe"]: x for x in cleaned}
+            merged_total = 0.0
+            for i, it in enumerate(pitems):
+                oe = str(it.get("oe") or "")
+                if oe in by_oe:
+                    pitems[i] = {**it, "final_price": by_oe[oe]["final_price"]}
+                try:
+                    merged_total += float(pitems[i].get("final_price") or 0)
+                except (TypeError, ValueError):
+                    pass
+            if merged_total > 0:
+                pricing["final_price"] = f"{round(merged_total, 2):.2f}"
+
+    if not has_child and not cleaned:
+        return jsonify(code=400, msg="没有有效改价项"), 400
+
+    # 存 override_pricing（send 时 rebuild 的输入）
+    row.override_pricing = {"items": cleaned, "child_overrides": body.get("child_overrides") or []}
+
+    pricing["items"] = pitems
+    # 重建话术（items 和 child 都可能变了）
+    pricing["text"] = _quote_text(row, r.get("car"), pitems,
+                                                 pricing.get("level"), rate)
+    r["pricing"] = pricing
+    row.price_json = r
 
     db.session.commit()
     _notify_changed(row)
     conv = db.session.get(Conversation, row.conversation_id)
     return jsonify(code=0, msg="success", data=_inquiry_json(row, conv))
+
+
+def _apply_child_overrides(pitems, child_overrides, rate):
+    """把 child_overrides 应用到 pitems 的 product.child 里。
+
+    child_overrides 格式：[{oe, brand_name?, retail_price}]
+    匹配：先按 oe 找到 item.product，再按 brand_name 匹配 child（或找第一个）。
+    应用后自动重算 sell_price / sell_price_fmt / retail_price_fmt。
+    返回 True 表示有实际改动。
+    """
+    if not child_overrides or not isinstance(child_overrides, list):
+        return False
+    changed = False
+    for co in child_overrides:
+        oe = str(co.get("oe") or "").strip()
+        bname = str(co.get("brand_name") or "").strip()
+        try:
+            retail = round(float(co.get("retail_price") or 0), 2)
+            if retail <= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+
+        for it in pitems:
+            if str(it.get("oe") or "") != oe:
+                continue
+            product = it.get("product")
+            if not product:
+                continue
+            children = list(product.get("child") or [])
+            target_idx = None
+            for ci, c in enumerate(children):
+                if bname and str(c.get("brand_name") or "").strip() == bname:
+                    target_idx = ci
+                    break
+                elif not bname:
+                    target_idx = ci  # 没指定品牌 → 改第一个
+                    break
+            if target_idx is None:
+                continue
+            old = children[target_idx]
+            sell_f = retail * (float(rate) if rate else 1.0)
+            new_child = {
+                **old,
+                "retail_price": f"{retail:.2f}",
+                "retail_price_fmt": f"¥{retail:.0f}",
+                "sell_price": f"{sell_f:.2f}",
+                "sell_price_fmt": f"¥{sell_f:.0f}",
+            }
+            children[target_idx] = new_child
+            product["child"] = children
+            it["product"] = product
+            changed = True
+    return changed
+
+
+@bp.get("/api/quote/inquiries/<int:inquiry_id>/explosion")
+@require_role()
+def get_explosion(inquiry_id):
+    """查询单个配件的爆炸图（前端点击询价列表中的爆炸图按钮调用）。
+
+    从 price_json.car 取 vin / carBrandCode，结合前端传入的 oe 查询爆炸图。
+    上游不稳定（实测 502 / 空返回），失败降级返回 {partImagesList: None}。
+
+    Query: oe=xxx  必填，目标配件的 OE 号
+    """
+    row = _visible_inquiry(inquiry_id)
+    if row is None:
+        return jsonify(code=404, msg="询价不存在或无权限"), 404
+    oe = (request.args.get("oe") or "").strip()
+    if not oe:
+        return jsonify(code=400, msg="oe 必填"), 400
+
+    r = row.price_json or {}
+    car = r.get("car") or {}
+    vin = car.get("vin") or row.vin or ""
+    brand_code = car.get("carBrandCode") or ""
+    if not vin:
+        return jsonify(code=400, msg="该询价无 VIN，无法查询爆炸图"), 400
+
+    try:
+        pi = qq_client.part_images(vin, oe)
+        rows = pi if isinstance(pi, list) else []
+        image_id = rows[0].get("imageId") if rows and isinstance(rows[0], dict) else ""
+        if not image_id:
+            return jsonify(code=0, msg="success", data={"partImagesList": None})
+        data = qq_client.part_images_list(vin, image_id, oe, brand_code)
+        result = data if isinstance(data, list) and data else None
+        return jsonify(code=0, msg="success", data={"partImagesList": result})
+    except qq_client.QuoteApiError as exc:
+        # 上游异常 → 降级为空，不拖垮前端
+        return jsonify(code=0, msg="success", data={"partImagesList": None, "error": str(exc)})
 
 
 def _visible_inquiry(inquiry_id):
@@ -192,15 +297,13 @@ def _notify_changed(row):
 def send_inquiry(inquiry_id):
     """人工发送报价（预览流动作）：可选 body.price 改价 → 话术联动 → 图前文后发出。
 
-    已报价拒绝重复发送 409；price 需为大于 0 的数字（两位小数）；下发失败转 review 返 502。
+    已报价询价允许重发（场景：改价后重新报价），下发失败转 review 返 502。
     """
     if not SEND_ENABLED:
         return jsonify(code=403, msg="发送功能未启用（.env 改 SEND_ENABLED 后重启）"), 403
     row = _visible_inquiry(inquiry_id)
     if row is None:
         return jsonify(code=404, msg="询价不存在"), 404
-    if row.status == QuoteInquiry.ST_SENT:
-        return jsonify(code=409, msg="该询价已报价，请勿重复发送"), 409
 
     body = request.get_json(silent=True) or {}
     price = body.get("price")
@@ -245,8 +348,23 @@ def ignore_inquiry(inquiry_id):
 def _inquiry_json(row, conv):
     """询价行出参：会话名走脱敏（与工作台一致），wxid 绝不外带。"""
     name = anonymize.resolved_name(conv.name, conv.wxid)
+
+    # 当天序号：同 created_at 日期、id <= 当前行、未删除的条数
+    daily_seq = row.id
+    if row.created_at:
+        try:
+            from sqlalchemy import func
+            daily_seq = db.session.query(func.count(QuoteInquiry.id)).filter(
+                QuoteInquiry.deleted_at.is_(None),
+                func.date(QuoteInquiry.created_at) == func.date(row.created_at),
+                QuoteInquiry.id <= row.id,
+            ).scalar() or row.id
+        except Exception:
+            daily_seq = row.id
+
     return {
         "id": row.id,
+        "daily_seq": int(daily_seq),
         "conversation_id": row.conversation_id,
         "message_id": int(row.message_id) if row.message_id else None,
         "conversation_name": name or anonymize.anon_label(conv.wxid),

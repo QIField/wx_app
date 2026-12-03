@@ -245,8 +245,15 @@ export const fetchQuoteInquiries = (params) => http.get('/quote/inquiries', { pa
 /** 单条询价详情（详情页用）。 */
 export const fetchQuoteInquiry = (id) => http.get(`/quote/inquiries/${id}`)
 
-/** 保存行内改价覆盖（详情页表格改价 debounce 调用）。body.items = [{oe, final_price}] */
-export const saveQuoteOverride = (id, items) => http.post(`/quote/inquiries/${id}/override`, { items })
+/** 询价爆炸图查询：GET /quote/inquiries/:id/explosion?oe=xxx → {partImagesList, error?}
+ * 后端串行调 partImages + partImagesList 两个上游，超时放宽 60s（与 manual-search 等重接口统一）。 */
+export const fetchQuoteExplosion = (id, oe) =>
+  http.get(`/quote/inquiries/${id}/explosion`, { params: { oe }, timeout: 60000 })
+
+/** 保存行内改价覆盖（详情页改价 debounce 调用）。
+ *  body 可以是旧格式 items 数组，或新格式 { items, child_overrides } 对象 */
+export const saveQuoteOverride = (id, body) =>
+  http.post(`/quote/inquiries/${id}/override`, Array.isArray(body) ? { items: body } : body)
 
 /** 人工发送报价（预览流动作）：price 可选改价（后端话术联动重建），图前文后发出。
  *  已报价 409 / 发送未启用 403 / 下发失败 502（询价转人工 review）。 */
