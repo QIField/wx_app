@@ -51,60 +51,70 @@ function openHistory() {
 /* 高亮定位目标消息的 id（CSS 类名匹配） */
 const highlightMsgId = ref(null)
 
-/** 从历史弹窗点击结果 → 打开对应会话 → 滚动定位 → 高亮目标消息。
- *  目标消息若不在已加载范围内，先 loadOlderMessages 补齐。
- *  入参 item 已由 HistoryDialog.mapItem 做过后端→前端字段映射。 */
+/** 从历史弹窗点击结果 → 打开对应会话 → 循环翻页找到目标消息 → 滚动定位 + 高亮。
+ *  QuoteCard 跨视图调用也走这里：item 只有 convId 没有 id 时，打开会话滚到底即可。
+ *
+ *  关键陷阱：后端默认一次只拉 50 条最新消息；目标消息如果更老，
+ *  必须循环调用 loadOlderMessages 往前翻，最多翻 MAX_PULL 次（500 条上限），
+ *  否则只翻一次就放弃 —— 用户表现为"点了没反应"。 */
+const MAX_PULL = 10 // 最多循环翻 10 页（默认页大小 50 → 最多补齐 500 条）
+
 async function onHistoryLocate(item) {
   const targetConvId = item.convId
-  if (!targetConvId || !item.id) return
+  if (!targetConvId) {
+    console.warn('[ChatPanel] locateMessage: 缺少 convId，放弃定位', item)
+    return
+  }
 
   // 打开目标会话（如果还没打开）
   await chat.ensureOpened(targetConvId)
   historyVisible.value = false
 
-  // 等待消息渲染
+  // 等待消息渲染 + DOM 可见（v-show 切换 display 也需要一帧）
   await nextTick()
+  await new Promise(r => requestAnimationFrame(r))
 
-  // 找目标消息在列表中的下标
-  const idx = chat.currentMessages.findIndex((m) => m.id === item.id)
-  if (idx < 0) {
-    // 消息可能在未加载的更早区域，尝试加载
-    if (chat.hasMore) {
-      await chat.loadOlderMessages()
-      await nextTick()
-    }
+  // === 只有 convId 没有 id → 打开会话滚到底即可（QuoteCard 未关联具体消息的场景） ===
+  if (!item.id) {
+    stickBottom()
+    return
   }
 
-  // 再次查找
+  // 循环翻页直到找到目标消息或 hasMore 耗尽（最多 MAX_PULL 次，防死循环）
+  let pullCount = 0
+  while (pullCount < MAX_PULL) {
+    const idx = chat.currentMessages.findIndex((m) => m.id === item.id)
+    if (idx >= 0) break // 找到了
+    if (!chat.hasMore) break // 没有更早可翻了
+    await chat.loadOlderMessages()
+    pullCount++
+    await nextTick()
+  }
+
   const finalIdx = chat.currentMessages.findIndex((m) => m.id === item.id)
-  if (finalIdx < 0) return
+  if (finalIdx < 0) {
+    console.warn('[ChatPanel] locateMessage: 未找到目标消息 id=%d（共 %d 条，翻了 %d 页 hasMore=%s），打开会话但不滚',
+      item.id, chat.currentMessages.length, pullCount, chat.hasMore)
+    stickBottom()
+    return
+  }
+
+  console.info('[ChatPanel] locateMessage: 找到目标 id=%d，列表位置 %d / %d，翻页 %d 次',
+    item.id, finalIdx, chat.currentMessages.length, pullCount)
 
   // 清除之前的高亮
   highlightMsgId.value = null
 
-  // 滚动到目标消息（消息数少则滚到底兜底，多数则精确锚定）
-  const target = document.querySelector(`[data-mid="${item.id}"]`)
-  if (target) {
-    // 图片消息：data-mid 在 img 上
+  // 直接用 data-mid 精确命中（MessageRow 已给 .msg 容器加了 :data-mid="msg.id"，
+  // 图片消息的 <img> 也有，所以这里无论什么消息类型都能精确定位）
+  const targetEl = document.querySelector(`[data-mid="${item.id}"]`)
+  if (targetEl) {
     highlightMsgId.value = item.id
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
   } else {
-    // 文本/卡片消息：找消息气泡容器（MessageRow 没有直接 data 属性，用遍历）
-    const msgs = scroller.value?.$el?.querySelectorAll('.msg, .sysline')
-    if (msgs?.length) {
-      highlightMsgId.value = item.id
-      // 滚动到大致位置：finalIdx * 近似平均高度
-      const wrap = scrollWrap()
-      if (wrap) {
-        // 先滚到底让最近消息全可见
-        wrap.scrollTop = wrap.scrollHeight
-        await nextTick()
-        // 再尝试用 wrapRef 里的原生元素按顺序定位
-        const rows = wrap.querySelectorAll('.msg')
-        const row = rows[finalIdx] || rows[0]
-        if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' })
-      }
-    }
+    // DOM 还没渲染到位（极端时序），给一个保底：滚到底让用户自己找
+    console.warn('[ChatPanel] locateMessage: findIndex 命中但 DOM data-mid 不存在，保底滚到底')
+    stickBottom()
   }
 
   // 高亮动画后清除

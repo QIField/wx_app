@@ -162,6 +162,7 @@ function onTextDbl(e) {
   <div
     v-else
     class="msg"
+    :data-mid="msg.id"
     :class="[{ out: msg.direction === 2, in: msg.direction !== 2, selectable, highlight: props.highlight }]"
     @click="selectable && emit('toggle', props.msg.id)"
   >

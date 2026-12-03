@@ -17,6 +17,8 @@ const emit = defineEmits(['refresh', 'open-detail'])
 
 /** 聊天面板 ref —— 用于定位聊天气泡 */
 const chatPanelRef = inject('chatPanelRef', null)
+/** 从其他视图（contacts）调用 locateMessage 前需先切回 chat 视图，否则 ChatPanel 虽挂载但 display:none */
+const ensureChatView = inject('ensureChatView', () => {})
 const expanded = ref(false)
 
 /** 展开体 ref —— JS 控制 height + display */
@@ -184,9 +186,10 @@ async function onJumpToBubble() {
   if (!convId) { ElMessage.warning('该询价未关联会话'); return }
   if (!chatPanelRef.value?.locateMessage) { ElMessage.error('聊天面板未就绪'); return }
   try {
-    // 后端 message_id 可以为 null（入库时无原始消息 id），此时只传 convId 让 ChatPanel 打开会话即可；
-    // 不能传 msgId || 0，ChatPanel.onHistoryLocate 有 `!item.id → 直接 return` 的短路，
-    // 0 会被 !0 判定为真 → 静默 return，表现为"点了没反应"。
+    // Bug 1 补全：从 contacts 视图点过来时 ChatPanel 虽常驻但 display:none，
+    // 先切回 chat 视图让 DOM 可见，scrollIntoView 才有效。
+    ensureChatView()
+    // Bug 2 修复：message_id 为空时只传 convId，不传 id=0（ChatPanel !0 会静默 return）。
     const payload = { convId }
     if (msgId) payload.id = msgId
     await chatPanelRef.value.locateMessage(payload)
