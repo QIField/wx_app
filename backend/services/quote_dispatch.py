@@ -99,6 +99,73 @@ def _name_of(s):
     return None if name in ("", "未知") else name
 
 
+def _fill_sender_name(scene, conversation_id):
+    """sender_name 四级 fallback（含 wxid 过滤 + GroupMember/Contact 反查）。
+
+    优先级：
+      1. scene 自己给了有效 sender_name（AI 提取成功 / 普通识别）→ 直接用
+      2. scene 带 _msg_id → 查 Message 精确回填（跳过 wxid 原文）
+         若 Message.name==wxid → 用 sender_wxid 查 GroupMember/Contact 反查
+      3. 该会话最新 IN 消息 → 扫最近 20 条，先找有真实 name 的；
+         全是 wxid 原文的 → 批量 GroupMember/Contact 反查
+      4. 以上都无 → None
+
+    wxid 判断与反查逻辑统一走 name_resolver 公共模块。
+    """
+    from backend.services.name_resolver import is_name_wxid_masked, wxid_to_display_name
+    from backend.models.message import Message
+
+    direct = _name_of(scene)
+    if direct:
+        return direct
+
+    # 优先用 scene 关联的那条消息——精度最高
+    msg_id = scene.get("_msg_id")
+    if msg_id:
+        m = db.session.get(Message, msg_id)
+        if m:
+            if m.sender_name and not is_name_wxid_masked(m.sender_name, m.sender_wxid):
+                return m.sender_name.strip()
+            # Message.name 是 wxid 原文 → wxid 反查
+            dn = wxid_to_display_name(m.sender_wxid, conversation_id)
+            if dn:
+                return dn
+
+    # 兜底：扫该会话最近 20 条 IN 消息
+    candidates = (
+        db.session.query(Message.sender_name, Message.sender_wxid)
+        .filter(
+            Message.conversation_id == conversation_id,
+            Message.direction == Message.DIR_IN,
+            Message.deleted_at.is_(None),
+            Message.sender_name.isnot(None),
+            Message.sender_name != "",
+        )
+        .order_by(Message.id.desc())
+        .limit(20)
+        .all()
+    )
+    # 第一遍：找有真实 name 的
+    masked_wxids = []
+    for name, wxid in candidates:
+        if not is_name_wxid_masked(name, wxid):
+            return name.strip()
+        if wxid:
+            masked_wxids.append(wxid)
+
+    # 第二遍：逐个 wxid 反查（GroupMember 优先 → Contact 兜底）
+    seen = set()
+    for wxid in masked_wxids:
+        if wxid in seen:
+            continue
+        seen.add(wxid)
+        dn = wxid_to_display_name(wxid, conversation_id)
+        if dn:
+            return dn
+
+    return None
+
+
 def dispatch(conversation_id, scenarios, blacklist):
     """场景落表（同一 conversation 可多条），返回写入行 list。
 
@@ -117,7 +184,7 @@ def dispatch(conversation_id, scenarios, blacklist):
         row = QuoteInquiry(
             conversation_id=conversation_id,
             message_id=s.get("_msg_id") or None,
-            sender_name=_name_of(s),
+            sender_name=_fill_sender_name(s, conversation_id),
             vin=_clean(s.get("vin")),
             part_name=_clean(s.get("part_name")),
             oem_no=_clean(s.get("oem_no")),

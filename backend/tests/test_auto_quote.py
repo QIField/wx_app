@@ -146,7 +146,66 @@ def test_dispatch_sender_name_unknown_normalized(app):
     """AI 输出「未知」署名归 None，不落未知进询价卡片。"""
     conv = make_conv("group1")
     rows = dispatch(conv.id, [{"sender_name": "未知", "vin": "VIN1"}], [])
+    # 现在有了 fallback——"未知"归 None 后，会从消息表兜底取最新 IN
+    # 这里先验证 fallback 也取不到（没造消息）→ 仍然 None
     assert rows[0].sender_name is None
+
+
+# ---------- sender_name fallback（dispatch 层三级兜底） ----------
+
+
+def test_dispatch_sender_name_uses_scene_direct_first(app):
+    """scene 自己给了有效 sender_name → 直接用（优先级最高）。"""
+    conv = make_conv("group1")
+    make_msg(conv.id, "节温器多少钱", sender="群里其他人")  # 最新 IN 消息是别人
+    rows = dispatch(conv.id, [{"sender_name": "张锐", "vin": "VIN1"}], [])
+    assert rows[0].sender_name == "张锐"  # scene 自带，不受消息表影响
+
+
+def test_dispatch_sender_name_fallback_by_msg_id(app):
+    """scene 无 sender_name 但带 _msg_id → 精确回填那条消息的 sender_name。"""
+    conv = make_conv("group1")
+    target = make_msg(conv.id, "节温器多少钱", sender="目标人")
+    make_msg(conv.id, "其他消息", sender="后来的人")  # 最新 IN 是另一个人
+    rows = dispatch(conv.id, [{"vin": "VIN1", "_msg_id": target.id}], [])
+    assert rows[0].sender_name == "目标人"  # 精确命中 _msg_id，不是"后来的人"
+
+
+def test_dispatch_sender_name_fallback_latest_in(app):
+    """scene 无 sender_name 也无 _msg_id → 兜底取该会话最新 IN 消息的 sender_name。"""
+    conv = make_conv("group1")
+    make_msg(conv.id, "旧消息", sender="张锐")
+    latest = make_msg(conv.id, "节温器多少钱", sender="老李")
+    # 再插一条客服 OUT 消息——最新 IN 应该还是"老李"
+    make_msg(conv.id, "收到", direction=Message.DIR_OUT, sender="客服")
+
+    rows = dispatch(conv.id, [{"vin": "VIN1"}], [])
+    assert rows[0].sender_name == "老李"  # 取最新 IN，跳过 OUT
+
+
+def test_dispatch_sender_name_no_messages_still_none(app):
+    """会话里没有任何 IN 消息 → 还是 None（不崩溃）。"""
+    conv = make_conv("group1")
+    make_msg(conv.id, "客服发出的", direction=Message.DIR_OUT, sender="客服")
+    rows = dispatch(conv.id, [{"vin": "VIN1"}], [])
+    assert rows[0].sender_name is None
+
+
+def test_dispatch_sender_name_fallback_skips_empty_sender(app):
+    """最新 IN 消息 sender_name 为空串 → 继续往上找，不会取到空串。"""
+    conv = make_conv("group1")
+    make_msg(conv.id, "旧消息", sender="张锐")
+    make_msg(conv.id, "匿名询价", sender="")  # sender_name 空串——被 filter 跳过
+    rows = dispatch(conv.id, [{"vin": "VIN1"}], [])
+    assert rows[0].sender_name == "张锐"  # 空串那条被跳过，回到上一条有效的
+
+
+def test_dispatch_sender_name_scene_unknown_falls_back_to_msg(app):
+    """AI 返回 sender_name='未知' → 归 None → 走 fallback 取消息。"""
+    conv = make_conv("group1")
+    make_msg(conv.id, "节温器多少钱", sender="张锐")
+    rows = dispatch(conv.id, [{"sender_name": "未知", "vin": "VIN1"}], [])
+    assert rows[0].sender_name == "张锐"  # "未知"被清洗后 fallback 到消息表
 
 
 def test_dispatch_broadcasts_inquiry_changed(app, monkeypatch):
