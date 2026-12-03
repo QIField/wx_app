@@ -152,47 +152,91 @@ def rebuild_quote_text(row, price=None):
 
 
 def rebuild_quote_text_with_override(row, price=None):
-    """重建话术（支持行内改价覆盖）。优先级：
-      1. override_pricing（人工详情页行内改价 → 所有配件价都变了）
-      2. body.price（QuoteCard 顶栏单卡改价 → 只改首件）
-      3. 原始话术（都没改就原样返回）
+    """重建话术（支持 child 级开思价改价 + 顶层 item.final_price 覆盖）。优先级：
+      1. override_pricing.child_overrides — child 级 retail_price 改价 → 自动重算 sell_price
+      2. override_pricing.items          — 顶层 item.final_price 覆盖
+      3. body.price                      — QuoteCard 顶栏单卡改价 → 只改首件
+      4. 原始话术（都没改就原样返回）
     """
     ov = row.override_pricing or {}
-    ov_items = list(ov.get("items") or [])
     r = row.price_json or {}
     pricing = dict(r.get("pricing") or {})
     stored = (pricing.get("text") or "").strip()
 
-    # 优先级 1：override_pricing 整包覆盖
-    if ov_items:
-        pitems = list(pricing.get("items") or [])
-        if pitems:
-            by_oe = {str(x.get("oe") or ""): x for x in ov_items}
-            merged_total = 0.0
-            new_items = []
-            for it in pitems:
-                oe = str(it.get("oe") or "")
-                if oe in by_oe:
-                    new_items.append({**it, "final_price": by_oe[oe]["final_price"]})
-                else:
-                    new_items.append(dict(it))
-                try:
-                    merged_total += float(new_items[-1].get("final_price") or 0)
-                except (TypeError, ValueError):
-                    pass
-            pricing["items"] = new_items
-            if merged_total > 0:
-                pricing["final_price"] = f"{round(merged_total, 2):.2f}"
-            pricing["text"] = _quote_text(row, r.get("car"), pricing["items"], pricing.get("level"), pricing.get("rate"))
-            row.price_json = {**r, "pricing": pricing}
-            return pricing["text"]
+    pitems = list(pricing.get("items") or [])
 
-    # 优先级 2：body.price（单卡顶栏改价）
+    # 优先级 1：child 级开思价改价（改 retail_price → 自动联动 sell_price）
+    child_overrides = list(ov.get("child_overrides") or [])
+    if child_overrides and pitems:
+        _apply_child_override_in_pricing(pitems, child_overrides, pricing.get("rate") or 1.0)
+
+    # 优先级 2：override_pricing.items（顶层 final_price 覆盖）
+    ov_items = list(ov.get("items") or [])
+    if ov_items and pitems:
+        by_oe = {str(x.get("oe") or ""): x for x in ov_items}
+        merged_total = 0.0
+        new_items = []
+        for it in pitems:
+            oe = str(it.get("oe") or "")
+            if oe in by_oe:
+                new_items.append({**it, "final_price": by_oe[oe]["final_price"]})
+            else:
+                new_items.append(dict(it))
+            try:
+                merged_total += float(new_items[-1].get("final_price") or 0)
+            except (TypeError, ValueError):
+                pass
+        pitems = new_items
+        if merged_total > 0:
+            pricing["final_price"] = f"{round(merged_total, 2):.2f}"
+
+    if child_overrides or ov_items:
+        pricing["items"] = pitems
+        pricing["text"] = _quote_text(row, r.get("car"), pitems, pricing.get("level"), pricing.get("rate"))
+        row.price_json = {**r, "pricing": pricing}
+        return pricing["text"]
+
+    # 优先级 3：body.price（单卡顶栏改价，兼容旧入口）
     if price is not None:
         return rebuild_quote_text(row, price)
 
-    # 都没改 → 原样返回
     return stored
+
+
+def _apply_child_override_in_pricing(pitems, child_overrides, rate):
+    """child_overrides → pitems.product.child 的 retail_price/sell_price。
+    与 quote_inquiry._apply_child_overrides 同逻辑，供 send 链路调用。"""
+    for co in child_overrides:
+        oe = str(co.get("oe") or "").strip()
+        bname = str(co.get("brand_name") or "").strip()
+        try:
+            retail = round(float(co.get("retail_price") or 0), 2)
+            if retail <= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        for it in pitems:
+            if str(it.get("oe") or "") != oe:
+                continue
+            product = it.get("product")
+            if not product:
+                continue
+            children = list(product.get("child") or [])
+            for ci, c in enumerate(children):
+                if bname and str(c.get("brand_name") or "").strip() != bname:
+                    continue
+                # 匹配到（指定品牌 或 第一个）就改
+                sell_f = retail * (float(rate) if rate else 1.0)
+                children[ci] = {
+                    **c,
+                    "retail_price": f"{retail:.2f}",
+                    "retail_price_fmt": f"¥{retail:.0f}",
+                    "sell_price": f"{sell_f:.2f}",
+                    "sell_price_fmt": f"¥{sell_f:.0f}",
+                }
+                break  # 每个 co 只改一个 child
+            product["child"] = children
+            it["product"] = product
 
 
 # ---------- 链路各段 ----------
@@ -563,67 +607,45 @@ def _assemble(ctx, row):
     }
 
 
-# 纯 ASCII 字母数字下划线 + @openim/大写字母的 pattern → 很可能是 wxid/账号，不是昵称
-# 真实昵称通常包含中文、emoji 或特殊符号（「是揚啊！」「广州名配🔜林远津」「佛山巴博瑞-烊」）
-_WXID_RE = re.compile(r'^[a-zA-Z0-9_\-]+(@openim)?$')
+def _resolve_real_name(sender_name, conv, message_id=None):
+    """V5：wxid 判断 + 反查统一走 name_resolver 公共模块。
 
-
-def _looks_like_wxid(s: str) -> bool:
-    """判断一个字符串是否像 wxid/账号（而非真实昵称）。
-
-    wxid 有几种形态：
-      - wxid_xxx 开头的内部 ID
-      - 纯字母数字的账号（kangweiyang001, zhufengyou002, au358m）
-      - 数字串 + @openim（25984982326870927@openim）
-    真实昵称通常带中文或 emoji，不会全 ASCII。
+    优先级：scene 自带有效 sender_name → Message 精确判断是否 wxid 原文
+    → GroupMember（群备注优先） → Contact → conv.wxid（单聊兜底） → conv.name → "客户"
     """
-    if not s:
-        return False
-    return bool(_WXID_RE.match(s))
-
-
-def _resolve_real_name(sender_name, conv):
-    """V3：优先用真实名称/备注，不直接用 wxid。
-
-    查找优先级：
-      1. sender_name 有值且不像 wxid → 直接用（真实昵称/姓名）
-      2. 单聊 → Contact 表按 conv.wxid 查 name
-      3. 群聊 + sender_name 像 wxid → GroupMember 表按 (conv.wxid=群ID, sender_name=成员wxid) 查 nickname
-      4. sender_name 像 wxid → Contact 表按 sender_name 查 name
-      5. 兜底 conv.name → "客户"
-    """
+    from backend.services.name_resolver import (
+        looks_like_wxid, is_name_wxid_masked, wxid_to_display_name,
+    )
     from backend.models.contact import Contact
 
     sn = (sender_name or "").strip()
-    is_wxid = _looks_like_wxid(sn)
 
-    # 1. sender_name 不像 wxid → 真实昵称/姓名，直接用
+    # 1. 判断 sender_name 是不是 wxid 原文
+    is_wxid = False
+    msg_wxid = None
+    if message_id:
+        from backend.models.message import Message
+        m = db.session.get(Message, message_id)
+        if m and m.sender_wxid:
+            msg_wxid = m.sender_wxid
+            is_wxid = is_name_wxid_masked(sn, m.sender_wxid)
+    if not is_wxid:
+        is_wxid = looks_like_wxid(sn)  # 兜底正则
+
+    # 2. 不是 wxid → 直接用
     if sn and not is_wxid:
         return sn
 
-    # 2. 单聊：用 conv.wxid 查对方真实名
+    # 3. 是 wxid → 走公共反查
+    wxid = msg_wxid or sn
+    dn = wxid_to_display_name(wxid, conv.id if conv else None)
+    if dn:
+        return dn
+
+    # 4. 单聊兜底：用 conv.wxid 查对方真实名（conv.wxid 比 sender_name 更准）
     if conv and conv.chat_type == Conversation.CHAT_SINGLE and conv.wxid:
         c = Contact.query.filter(
             Contact.wxid == conv.wxid, Contact.deleted_at.is_(None),
-        ).first()
-        if c and c.name:
-            return c.name.strip()
-
-    # 3. 群聊 + sender_name 像 wxid → GroupMember 查群内昵称
-    if conv and conv.chat_type == Conversation.CHAT_GROUP and conv.wxid and is_wxid:
-        from backend.models.group_member import GroupMember
-        g = GroupMember.query.filter(
-            GroupMember.chatroom_wxid == conv.wxid,
-            GroupMember.wxid == sn,
-            GroupMember.deleted_at.is_(None),
-        ).first()
-        if g and g.nickname:
-            return g.nickname.strip()
-
-    # 4. sender_name 像 wxid → Contact 查（可能是好友的 wxid）
-    if is_wxid:
-        c = Contact.query.filter(
-            Contact.wxid == sn, Contact.deleted_at.is_(None),
         ).first()
         if c and c.name:
             return c.name.strip()
@@ -674,7 +696,7 @@ def _quote_text(row, car, items, level=None, rate=None):
 
     # 头部
     conv = db.session.get(Conversation, row.conversation_id)
-    who = _resolve_real_name(row.sender_name, conv)
+    who = _resolve_real_name(row.sender_name, conv, row.message_id)
     blocks.append(f"@{who}")
 
     # 读当前会话/用户的「原厂OE详号」开关（设备维度：带 conv.openid 精确命中）
