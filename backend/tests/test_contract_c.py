@@ -96,13 +96,17 @@ def make_msg(conv_id):
     db.session.commit()
 
 
-def set_remark(wxid, enabled):
-    row = ContactRemarkConfig.query.filter_by(scope_type="group", target_wxid=wxid).first()
+def set_remark(wxid, enabled, quote_mode=None):
+    row = ContactRemarkConfig.query.filter_by(scope_type="group", target_wxid=wxid,
+                                              openid="dev-openid", deleted_at=None).first()
     if row is None:
-        db.session.add(ContactRemarkConfig(scope_type="group", target_wxid=wxid,
-                                           auto_quote_enabled=enabled))
+        row = ContactRemarkConfig(scope_type="group", target_wxid=wxid, openid="dev-openid",
+                                  auto_quote_enabled=enabled, quote_mode=quote_mode)
+        db.session.add(row)
     else:
         row.auto_quote_enabled = enabled
+        if quote_mode is not None:
+            row.quote_mode = quote_mode
     db.session.commit()
 
 
@@ -138,8 +142,8 @@ def test_contract_c_truth_table(app, monkeypatch, enabled, ai, mode, expect):
     calls = patch_chain(monkeypatch)
     conv = make_conv()
     make_msg(conv.id)
-    set_remark(conv.wxid, enabled)
-    set_config(ai_enabled=ai, quote_mode=mode)
+    set_remark(conv.wxid, enabled, quote_mode=mode)  # 报价模式现在存在联系人级
+    set_config(ai_enabled=ai)
 
     # 入口闸门：资格不过（含 AI 关）不起计时，流程根本不开始
     auto_quote.on_new_message(conv.id)

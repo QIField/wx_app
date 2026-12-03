@@ -190,7 +190,18 @@ def _validated_payload(body):
     if "oe_detail_enabled" in body and body.get("oe_detail_enabled") is not None:
         oe_detail = bool(body.get("oe_detail_enabled"))
 
-    return (remark, auto_quote, tags, level, oe_detail), None
+    quote_mode = None
+    if "quote_mode" in body:
+        raw_qm = body.get("quote_mode")
+        if raw_qm is None or raw_qm == "":
+            quote_mode = None
+        else:
+            qm = str(raw_qm).strip()
+            if qm not in ("preview", "auto"):
+                return None, "自动报价模式只能是 preview/auto"
+            quote_mode = qm
+
+    return (remark, auto_quote, tags, level, oe_detail, quote_mode), None
 
 
 def _compute_display_name(scope, wxid, remark_name):
@@ -222,7 +233,7 @@ def _save_config(scope, wxid, openid, body, sync_wechat=True):
     payload, err = _validated_payload(body)
     if err:
         return jsonify(code=400, msg=err), 400
-    remark, auto_quote, tags, level, oe_detail = payload
+    remark, auto_quote, tags, level, oe_detail, quote_mode = payload
 
     # 空 openid 兜底：尝试解析
     if not openid:
@@ -280,6 +291,11 @@ def _save_config(scope, wxid, openid, body, sync_wechat=True):
         if bool(cfg.oe_detail_enabled) != oe_detail:
             diff.append("OE详号关→开" if oe_detail else "OE详号开→关")
         cfg.oe_detail_enabled = oe_detail
+    if quote_mode is not None:
+        old_mode = cfg.quote_mode or "preview"
+        if old_mode != quote_mode:
+            diff.append(f"自动报价模式[{old_mode}]→[{quote_mode}]")
+        cfg.quote_mode = quote_mode
     db.session.commit()
 
     # 客户等级变更 → 后台线程重算所有 pending/review 询价（不阻塞请求）

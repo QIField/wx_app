@@ -20,21 +20,18 @@ IMAGE = "https://data.gzbbr.com/admin/Tools.Pic/?frey_no=724500877"
 TEXT = "【宝马 X3】\n节温器总成（OE 11538635689）\n报价 ¥72.16"
 
 
-def make_conv(wxid="group1"):
+def make_conv(wxid="group1", quote_mode="preview"):
     conv = Conversation(openid="dev01", wxid=wxid, chat_type=Conversation.CHAT_GROUP, name="测试群")
     db.session.add(conv)
+    # 联系人级自动报价配置（默认 preview，与产品语义一致；需要 auto 的测试显式传）
+    from backend.models.contact_remark_config import ContactRemarkConfig, SCOPE_GROUP
+    remark = ContactRemarkConfig(
+        scope_type=SCOPE_GROUP, target_wxid=wxid, openid="dev01",
+        auto_quote_enabled=True, quote_mode=quote_mode,
+    )
+    db.session.add(remark)
     db.session.commit()
     return conv
-
-
-def set_device_mode(mode, openid="dev01"):
-    """device 行报价模式 upsert（merged_config 只读 device 行）。"""
-    row = QuoteConfig.query.filter_by(scope="device", openid=openid).first()
-    if row is None:
-        db.session.add(QuoteConfig(scope="device", openid=openid, quote_mode=mode, ai_enabled=True))
-    else:
-        row.quote_mode = mode
-    db.session.commit()
 
 
 def make_inquiry(conv, image=IMAGE, text=TEXT, status=QuoteInquiry.ST_PENDING):
@@ -79,9 +76,8 @@ def test_skipped_in_preview_mode(app):
 
 def test_skipped_when_send_disabled(app, monkeypatch):
     """SEND_ENABLED=false（只收不发阶段）：整体跳过。"""
-    conv = make_conv()
+    conv = make_conv(quote_mode="auto")
     row = make_inquiry(conv)
-    set_device_mode("auto")
     monkeypatch.setattr(quote_sender, "SEND_ENABLED", False)
     assert quote_sender.auto_send_pending([row]) == 0
     assert row.status == QuoteInquiry.ST_PENDING
@@ -89,9 +85,8 @@ def test_skipped_when_send_disabled(app, monkeypatch):
 
 def test_auto_send_text_only(app, sender_spy):
     """有产品图也只发话术文本（图片不再下发，仅保留在 price_json 里供前端展示）。"""
-    conv = make_conv()
+    conv = make_conv(quote_mode="auto")
     row = make_inquiry(conv, image=IMAGE)  # price_json 里有图片
-    set_device_mode("auto")
 
     assert quote_sender.auto_send_pending([row]) == 1
     assert sender_spy["image"] == []  # 图片不再下发
@@ -111,9 +106,8 @@ def test_auto_send_text_only(app, sender_spy):
 
 def test_no_image_does_not_block(app, sender_spy):
     """无产品图时照样只发话术——行为和有图完全一致。"""
-    conv = make_conv()
+    conv = make_conv(quote_mode="auto")
     row = make_inquiry(conv, image="")
-    set_device_mode("auto")
 
     assert quote_sender.auto_send_pending([row]) == 1
     assert sender_spy["image"] == []
@@ -133,9 +127,8 @@ def test_no_product_or_text_stays_pending(app):
 
 def test_dispatch_failure_goes_review(app, sender_spy, monkeypatch):
     """话术下发失败 → 进 review，error 记原因。"""
-    conv = make_conv()
+    conv = make_conv(quote_mode="auto")
     row = make_inquiry(conv)
-    set_device_mode("auto")
 
     def boom(**kw):
         raise send_service.SendDispatchError("网络不可达")
@@ -150,10 +143,9 @@ def test_dispatch_failure_goes_review(app, sender_spy, monkeypatch):
 
 def test_batch_resilient(app, sender_spy, monkeypatch):
     """批量：单条发送异常不影响其余行。"""
-    conv = make_conv()
+    conv = make_conv(quote_mode="auto")
     bad = make_inquiry(conv)
     good = make_inquiry(conv)
-    set_device_mode("auto")
 
     real_post_text = send_service.middle_sender.post_text
     state = {"n": 0}

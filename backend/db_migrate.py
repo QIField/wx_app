@@ -76,6 +76,9 @@ def upgrade_existing_schema():
     _try_alter("ALTER TABLE device ADD COLUMN wxid VARCHAR(64) NULL")
     _try_alter("ALTER TABLE device ADD INDEX idx_device_wxid (wxid)")
     _backfill_device_wxids()
+    # 2026-12-03 联系人级自动报价模式：每个群/好友独立配置 preview/auto，
+    # NULL 表示跟随设备级 quote_config.quote_mode；存量行自动为 NULL（即不变）
+    _try_alter("ALTER TABLE contact_remark_config ADD COLUMN quote_mode VARCHAR(10) NULL")
 
 
 def _backfill_remark_config():

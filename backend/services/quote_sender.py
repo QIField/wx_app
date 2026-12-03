@@ -28,11 +28,30 @@ from backend.sync.send_service import SendDispatchError
 log = logging.getLogger(__name__)
 
 
+def _resolve_quote_mode(conv):
+    """一条询价最终生效的报价模式：取联系人级 quote_mode。
+
+    有值（preview/auto）→ 用它；
+    没设（NULL/空）→ 默认 "preview"（仅预览）。
+    """
+    from backend.models.contact_remark_config import ContactRemarkConfig, SCOPE_GROUP, SCOPE_USER
+
+    if conv is None:
+        return "preview"
+    scope = SCOPE_GROUP if conv.chat_type == Conversation.CHAT_GROUP else SCOPE_USER
+    remark = ContactRemarkConfig.query.filter_by(
+        scope_type=scope, target_wxid=conv.wxid, openid=conv.openid, deleted_at=None,
+    ).first()
+    if remark and remark.quote_mode in ("preview", "auto"):
+        return remark.quote_mode
+    return "preview"
+
+
 def auto_send_pending(rows):
     """批量自动发送（算价后调用）：逐条尝试，单条异常不影响其余；返回发出条数。
 
-    SEND_ENABLED 关闭整体跳过；每条询价按所属设备取 device scope 的 quote_mode
-    （不同设备可以独立配置 preview/auto），preview 跳过。
+    SEND_ENABLED 关闭整体跳过；每条询价按所属会话的联系人级 quote_mode
+    判定（preview 跳过、auto 才发；未设置默认 preview）。
     """
     if not rows or not SEND_ENABLED:
         return 0
@@ -40,7 +59,7 @@ def auto_send_pending(rows):
     for row in rows:
         try:
             conv = db.session.get(Conversation, row.conversation_id)
-            mode = merged_config(conv.openid if conv else None)["quote_mode"]
+            mode = _resolve_quote_mode(conv)
             if mode != "auto":
                 continue
             if _send_one(row):

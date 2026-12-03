@@ -57,6 +57,10 @@ class ContactRemarkConfig(db.Model, SoftDeleteMixin):
         db.Boolean, nullable=False, default=False,
         comment="是否在报价话术里显示原厂替换/对号的原始 OE 号码",
     )
+    quote_mode = db.Column(
+        db.String(10), nullable=True, default=None,
+        comment="自动报价模式：preview / auto / NULL 跟随设备级",
+    )
     updated_at = db.Column(db.DateTime, server_default=db.func.now(), onupdate=db.func.now())
 
     __table_args__ = (
@@ -73,4 +77,5 @@ class ContactRemarkConfig(db.Model, SoftDeleteMixin):
             "oe_detail_enabled": bool(self.oe_detail_enabled),
             "level": self.level or self.LEVEL_NORMAL,
             "tags": list(self.tags or []),
+            "quote_mode": self.quote_mode,  # null = 跟随设备级
         }
