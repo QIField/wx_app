@@ -1,44 +1,55 @@
 <script setup>
-/** 统一备注编辑器：备注名称 + 自动报价开关 + 标签（查看/编辑一体）。
- *  由聊天侧栏（ChatSidePanel）与通讯录详情（ContactDetail）复用，
- *  数据源统一走 remark-config API——同一目标全场景读同一行配置。 */
-import { ref, watch } from 'vue'
+/** 统一备注编辑器 —— 微信设置页风格，行内直接编辑 + 即时保存。
+ *  交互：
+ *   · 文本行（备注名称、客户等级）— 点击即编辑，回车或失焦自动保存
+ *   · 开关行（自动报价、OE详号）   — 点击开关立即保存
+ *   · 标签行                      — 回车添加 / 点击 × 删除，立即保存
+ *  由 ChatSidePanel 与 ContactDetail 复用，数据源统一走 remark-config API。 */
+import { nextTick, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 
 const props = defineProps({
-  /** (targetKey) => Promise<config> */
   fetch: { type: Function, required: true },
-  /** (targetKey, payload) => Promise<config> */
-  save: { type: Function, required: true },
-  /** 目标条目 id：变化即重载（切换联系人/群/群成员） */
+  save:  { type: Function, required: true },
   targetKey: { type: [String, Number], default: '' },
 })
 const emit = defineEmits(['saved'])
 
+/** 客户等级（与后端 ContactRemarkConfig.ALLOWED_LEVELS 同步） */
+const LEVEL_OPTIONS = [
+  { key: 'vip_a',   label: 'VIP-A · 月结大客户' },
+  { key: 'vip_b',   label: 'VIP-B · 月结' },
+  { key: 'normal',  label: '普通客户' },
+]
+
+/* ---------- 状态 ---------- */
 const loading = ref(false)
 const loadErr = ref('')
 const cfg = ref(null)
-const editing = ref(false)
-const saving = ref(false)
-const err = ref('')
-const draftName = ref('')
-const draftQuote = ref(false)
-const draftOeDetail = ref(false)
-const draftLevel = ref('normal')
-const draftTags = ref([])
-const tagInput = ref('')
 
-/** 客户等级（与后端 ContactRemarkConfig.ALLOWED_LEVELS 同步） */
-const LEVEL_LABELS = [
-  { key: 'vip_a', label: 'VIP-A · 月结大客户' },
-  { key: 'vip_b', label: 'VIP-B · 月结' },
-  { key: 'normal', label: '普通客户' },
-]
+/** 每行独立的编辑态：'idle' | 'editing' */
+const editState = reactive({
+  name:  'idle',
+})
 
-function levelLabelOf(key) {
-  return LEVEL_LABELS.find((l) => l.key === key)?.label || '普通客户'
-}
+/** 每行独立的保存中标记（用于右侧小 loading 指示） */
+const saving = reactive({
+  name:  false,
+  quote: false,
+  oe:    false,
+  level: false,
+  tags:  false,
+})
 
+/** 文本输入用的草稿（只有编辑中的行才持有） */
+const draftName  = ref('')
+const tagInput   = ref('')
+const err        = ref('')
+
+/** template ref：用于 nextTick 后 focus */
+const nameInputRef = ref(null)
+
+/* ---------- 加载 ---------- */
 async function load() {
   if (!props.targetKey) { cfg.value = null; return }
   loading.value = true
@@ -53,216 +64,451 @@ async function load() {
   }
 }
 
-watch(() => props.targetKey, () => {
-  editing.value = false
-  err.value = ''
-  load()
-}, { immediate: true })
+watch(
+  () => props.targetKey,
+  () => {
+    editState.name = 'idle'
+    err.value = ''
+    load()
+  },
+  { immediate: true },
+)
 
-function startEdit() {
-  draftName.value = cfg.value?.remark_name || ''
-  draftQuote.value = !!cfg.value?.auto_quote_enabled
-  draftOeDetail.value = !!cfg.value?.oe_detail_enabled
-  draftLevel.value = cfg.value?.level || 'normal'
-  draftTags.value = [...(cfg.value?.tags || [])]
-  tagInput.value = ''
+/* ---------- 文本行：点击即编辑 ---------- */
+function startEditName() {
+  if (!cfg.value || saving.name) return
+  draftName.value = cfg.value.remark_name || ''
+  editState.name  = 'editing'
   err.value = ''
-  editing.value = true
+  nextTick(() => {
+    const el = nameInputRef.value
+    if (el) { el.focus(); el.select() }
+  })
 }
 
-function addTag() {
-  const t = tagInput.value.trim()
-  if (!t) return
-  if (t.length > 12) { err.value = '单个标签不能超过 12 字'; return }
-  if (draftTags.value.length >= 10) { err.value = '标签最多 10 个'; return }
-  if (!draftTags.value.includes(t)) draftTags.value.push(t)
-  tagInput.value = ''
-  err.value = ''
+/** 回车保存 */
+function onNameEnter()  { persistName() }
+
+/** 失焦保存（点击外部） */
+function onNameBlur(e) {
+  if (e.relatedTarget && e.relatedTarget.closest('.rk-row.level')) return
+  persistName()
 }
 
-function removeTag(i) {
-  draftTags.value.splice(i, 1)
-  err.value = ''
-}
-
-async function saveEdit() {
-  if (draftName.value.trim().length > 100) {
-    err.value = '备注不能超过 100 字'
-    return
-  }
-  saving.value = true
+/* ---------- 文本行保存 ---------- */
+async function persistName() {
+  if (editState.name !== 'editing' || saving.name) return
+  const trimmed = draftName.value.trim()
+  if (trimmed.length > 100) { err.value = '备注不能超过 100 字'; return }
+  saving.name = true
   try {
     cfg.value = await props.save(props.targetKey, {
-      remark_name: draftName.value.trim(),
-      auto_quote_enabled: draftQuote.value,
-      oe_detail_enabled: draftOeDetail.value,
-      level: draftLevel.value,
-      tags: [...draftTags.value],
+      ...cfg.value,
+      remark_name: trimmed,
     })
-    editing.value = false
+    editState.name = 'idle'
+    err.value = ''
     emit('saved', cfg.value)
-    ElMessage.success('备注设置已保存')
   } catch (e) {
     err.value = e.message || '保存失败'
   } finally {
-    saving.value = false
+    saving.name = false
+  }
+}
+
+/* ---------- 客户等级：下拉框 change 即保存 ---------- */
+async function changeLevel(e) {
+  const next = e.target.value
+  if (!cfg.value || saving.level || next === cfg.value.level) return
+  saving.level = true
+  try {
+    cfg.value = await props.save(props.targetKey, { ...cfg.value, level: next || 'normal' })
+    err.value = ''
+    emit('saved', cfg.value)
+  } catch (err_) {
+    err.value = err_.message || '保存失败'
+    ElMessage.error(err_.message || '保存失败')
+  } finally {
+    saving.level = false
+  }
+}
+
+/* ---------- 开关行：点击即保存 ---------- */
+async function toggleQuote() {
+  if (!cfg.value || saving.quote) return
+  saving.quote = true
+  const next = !cfg.value.auto_quote_enabled
+  try {
+    cfg.value = await props.save(props.targetKey, {
+      ...cfg.value,
+      auto_quote_enabled: next,
+    })
+    err.value = ''
+    emit('saved', cfg.value)
+  } catch (e) {
+    cfg.value.auto_quote_enabled = !next // 回滚 UI
+    err.value = e.message || '保存失败'
+    ElMessage.error(e.message || '保存失败')
+  } finally {
+    saving.quote = false
+  }
+}
+
+async function toggleOe() {
+  if (!cfg.value || saving.oe) return
+  saving.oe = true
+  const next = !cfg.value.oe_detail_enabled
+  try {
+    cfg.value = await props.save(props.targetKey, {
+      ...cfg.value,
+      oe_detail_enabled: next,
+    })
+    err.value = ''
+    emit('saved', cfg.value)
+  } catch (e) {
+    cfg.value.oe_detail_enabled = !next
+    err.value = e.message || '保存失败'
+    ElMessage.error(e.message || '保存失败')
+  } finally {
+    saving.oe = false
+  }
+}
+
+/* ---------- 标签行 ---------- */
+async function addTag() {
+  const t = tagInput.value.trim()
+  if (!t) return
+  if (t.length > 12) { err.value = '单个标签不能超过 12 字'; return }
+  if ((cfg.value?.tags?.length || 0) >= 10) { err.value = '标签最多 10 个'; return }
+  if (cfg.value?.tags?.includes(t)) { tagInput.value = ''; return }
+  const nextTags = [...(cfg.value?.tags || []), t]
+  saving.tags = true
+  try {
+    cfg.value = await props.save(props.targetKey, { ...cfg.value, tags: nextTags })
+    tagInput.value = ''
+    err.value = ''
+    emit('saved', cfg.value)
+  } catch (e) {
+    err.value = e.message || '保存失败'
+    ElMessage.error(e.message || '保存失败')
+  } finally {
+    saving.tags = false
+  }
+}
+
+async function removeTag(i) {
+  const nextTags = [...(cfg.value?.tags || [])]
+  nextTags.splice(i, 1)
+  saving.tags = true
+  try {
+    cfg.value = await props.save(props.targetKey, { ...cfg.value, tags: nextTags })
+    err.value = ''
+    emit('saved', cfg.value)
+  } catch (e) {
+    err.value = e.message || '保存失败'
+    ElMessage.error(e.message || '保存失败')
+  } finally {
+    saving.tags = false
   }
 }
 </script>
 
 <template>
   <div class="rk">
+    <!-- 加载态 -->
     <div v-if="loading" class="rk-state">加载中…</div>
-    <div v-else-if="loadErr" class="rk-state">{{ loadErr }}</div>
+    <div v-else-if="loadErr" class="rk-state err">{{ loadErr }}</div>
 
     <template v-else-if="cfg">
-      <!-- 查看态 -->
-      <template v-if="!editing">
-        <div class="rk-row"><span class="k">备注名称</span><span :class="{ dim: !cfg.remark_name }">{{ cfg.remark_name || '暂无备注' }}</span></div>
-        <div class="rk-row">
-          <span class="k">自动报价</span>
-          <span class="quote-chip" :class="{ on: cfg.auto_quote_enabled }">{{ cfg.auto_quote_enabled ? '已开启' : '未开启' }}</span>
-        </div>
-        <div class="rk-row">
-          <span class="k">OE详号</span>
-          <span class="quote-chip" :class="{ on: cfg.oe_detail_enabled }">{{ cfg.oe_detail_enabled ? '已开启' : '未开启' }}</span>
-        </div>
-        <div class="rk-row">
-          <span class="k">客户等级</span>
-          <span class="level-chip" :class="(cfg.level || 'normal')">{{ levelLabelOf(cfg.level) }}</span>
-        </div>
-        <div class="rk-row">
-          <span class="k">标签</span>
-          <span class="tag-list">
-            <span v-for="t in cfg.tags" :key="t" class="chip">{{ t }}</span>
-            <span v-if="!cfg.tags.length" class="dim">暂无标签</span>
-          </span>
-        </div>
-        <div class="rk-actions">
-          <el-button size="small" type="primary" plain @click="startEdit">编辑</el-button>
-        </div>
-      </template>
-
-      <!-- 编辑态 -->
-      <template v-else>
-        <div class="rk-edit">
-          <input
-            v-model="draftName"
-            class="rk-input"
-            placeholder="备注名称（≤100 字）"
-            maxlength="100"
-          >
-          <div class="rk-quotes">
-            <div class="rk-quote">
-              <span class="q-label">自动报价</span>
-              <el-switch v-model="draftQuote" />
-            </div>
-            <div class="rk-quote">
-              <span class="q-label">OE详号</span>
-              <el-switch v-model="draftOeDetail" />
-            </div>
-          </div>
-          <div class="rk-edit-row">
-            <span class="k">客户等级</span>
-            <el-select v-model="draftLevel" size="small" class="rk-level-select">
-              <el-option
-                v-for="l in LEVEL_LABELS"
-                :key="l.key"
-                :value="l.key"
-                :label="l.label"
-              />
-            </el-select>
-          </div>
-          <div class="rk-edit-row">
-            <span class="tag-list">
-              <span v-for="(t, i) in draftTags" :key="t" class="chip">
-                {{ t }}<button class="chip-x" title="删除标签" @click="removeTag(i)">×</button>
-              </span>
-              <span v-if="!draftTags.length" class="dim">暂无标签</span>
+      <!-- ====== 备注名称（点击编辑 / 回车&失焦保存） ====== -->
+      <div
+        class="rk-row name"
+        :class="{ editing: editState.name === 'editing' }"
+        @click="startEditName"
+      >
+        <span class="k">备注名称</span>
+        <div class="v-wrap">
+          <!-- 展示态 -->
+          <template v-if="editState.name !== 'editing'">
+            <span class="v" :class="{ dim: !cfg.remark_name }">
+              {{ cfg.remark_name || '点击填写备注' }}
             </span>
-          </div>
-          <div class="rk-edit-row">
+            <span class="caret">›</span>
+          </template>
+          <!-- 编辑态 -->
+          <template v-else>
             <input
-              v-model="tagInput"
+              ref="nameInputRef"
               class="rk-input"
-              placeholder="输入标签后回车添加（≤12 字）"
-              @keydown.enter.prevent="addTag"
+              :value="draftName"
+              maxlength="100"
+              placeholder="备注名称（≤100 字）"
+              @keydown.enter.prevent="onNameEnter"
+              @blur="onNameBlur"
+              @click.stop
+              @mousedown.stop
             >
-            <span class="cnt num">{{ draftTags.length }}/10</span>
-          </div>
-          <div class="rk-actions">
-            <el-button size="small" type="primary" :loading="saving" @click="saveEdit">保存</el-button>
-            <el-button size="small" @click="editing = false">取消</el-button>
-            <span v-if="err" class="rk-err">{{ err }}</span>
-          </div>
+            <span v-if="saving.name" class="mini-loading" />
+          </template>
         </div>
-      </template>
+      </div>
+
+      <!-- ====== 自动报价（开关即保存，右侧对齐） ====== -->
+      <div class="rk-row" @click="toggleQuote">
+        <span class="k">自动报价</span>
+        <div class="v-wrap right-align">
+          <span
+            class="wx-switch"
+            :class="{ on: cfg.auto_quote_enabled, busy: saving.quote }"
+          ><span class="thumb" /></span>
+        </div>
+      </div>
+
+      <!-- ====== OE详号（开关即保存，右侧对齐） ====== -->
+      <div class="rk-row" @click="toggleOe">
+        <span class="k">OE详号</span>
+        <div class="v-wrap right-align">
+          <span
+            class="wx-switch"
+            :class="{ on: cfg.oe_detail_enabled, busy: saving.oe }"
+          ><span class="thumb" /></span>
+        </div>
+      </div>
+
+      <!-- ====== 客户等级（始终下拉框，change 即保存，右对齐） ====== -->
+      <div class="rk-row level">
+        <span class="k">客户等级</span>
+        <div class="v-wrap right-align">
+          <select
+            class="rk-select tight"
+            :value="cfg.level || 'normal'"
+            :disabled="saving.level"
+            @change="changeLevel"
+          >
+            <option v-for="l in LEVEL_OPTIONS" :key="l.key" :value="l.key">
+              {{ l.label }}
+            </option>
+          </select>
+          <span v-if="saving.level" class="mini-loading" />
+        </div>
+      </div>
+
+      <!-- ====== 标签（回车添加 / × 删除，立即保存） ====== -->
+      <div class="rk-row tags">
+        <span class="k">标签</span>
+        <div class="v-wrap tags-wrap">
+          <template v-if="!cfg.tags.length">
+            <span class="v dim">暂无标签</span>
+          </template>
+          <template v-else>
+            <span
+              v-for="(t, i) in cfg.tags"
+              :key="t"
+              class="tag"
+            >{{ t }}<button class="tag-x" @click.stop="removeTag(i)" title="删除">×</button></span>
+          </template>
+          <input
+            v-model="tagInput"
+            class="rk-input tag-input"
+            :class="{ busy: saving.tags }"
+            placeholder="输入后回车添加"
+            maxlength="12"
+            @keydown.enter.prevent="addTag"
+          >
+          <span class="cnt num">{{ cfg.tags.length }}/10</span>
+        </div>
+      </div>
+
+      <!-- 错误提示 -->
+      <div v-if="err" class="rk-err">{{ err }}</div>
     </template>
   </div>
 </template>
 
 <style scoped>
-/* 纯点选/展示场景禁止划选；输入框保留可选中文本 */
-.rk { padding: 12px 16px; user-select: none; font-size: 12.5px; }
-.rk input { user-select: text; }
+/* ================================================================
+   备注编辑器 · 微信设置页风格
+   视觉：浅灰分割线、紧凑行高、右侧 caret/switch 对齐
+   交互：行内编辑 / 即时保存 / 每行独立 loading
+   ================================================================ */
 
+.rk {
+  padding: 4px 0;
+  font-size: 13px;
+  user-select: none;
+  --rk-k: 72px;          /* 左侧 label 固定宽度，右列全部对齐 */
+}
+.rk input, .rk select { user-select: text; }
+
+/* ---------- 行：左 label + 右 value 对齐 ---------- */
 .rk-row {
-  display: flex; gap: 12px; align-items: flex-start;
-  padding: 6px 0;
-  border-bottom: 1px dashed #eef1f6;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--c-border);
+  cursor: default;
+  transition: background 0.12s;
 }
-.rk-row:last-of-type { border-bottom: none; }
-.k { width: 60px; flex-shrink: 0; color: var(--c-text-sub); }
-.dim { color: var(--c-text-sub); }
+.rk-row:first-of-type { border-top: none; }
+.rk-row.editing { background: #f8fafd; cursor: text; }
+.rk-row:not(.editing):has(.caret):hover { background: #f4f6fb; cursor: pointer; }
 
-.quote-chip {
-  font-size: 11px; line-height: 20px; padding: 0 8px; border-radius: 3px;
-  background: #f1f3f7; color: var(--c-text-sub); border: 1px solid var(--c-border);
+.k {
+  flex: none;
+  width: var(--rk-k);
+  color: var(--c-text);
+  font-weight: 500;
+  font-size: 13px;
 }
-.quote-chip.on { background: #e8f7ee; color: #1a7f4b; border-color: #b5e3c9; }
 
-.tag-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
-.chip {
-  display: inline-flex; align-items: center; gap: 3px;
-  font-size: 11px; line-height: 20px; padding: 0 8px; border-radius: 3px;
-  background: var(--c-primary-soft); color: var(--c-primary-deep);
+/* value 容器：占满剩余宽度，内部元素对齐 */
+.v-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.v {
+  flex: 1;
+  min-width: 0;
+  color: var(--c-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.v.dim { color: var(--c-text-sub); }
+
+/* 右箭头 */
+.caret {
+  flex: none;
+  color: #c4cddc;
+  font-size: 18px;
+  line-height: 1;
+  margin-left: auto;
+  font-weight: 300;
+}
+
+/* ---------- 开关行：容器推到最右，开关紧贴右边缘 ---------- */
+.v-wrap.right-align { justify-content: flex-end; }
+
+/* ---------- 微信风格开关 ---------- */
+.wx-switch {
+  position: relative;
+  width: 44px;
+  height: 24px;
+  flex: none;
+  border-radius: 999px;
+  background: #d1d5dc;
+  transition: background 0.18s;
+  cursor: pointer;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.wx-switch .thumb {
+  position: absolute;
+  top: 2px; left: 2px;
+  width: 20px; height: 20px;
+  border-radius: 50%;
+  background: #fff;
+  transition: left 0.18s;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
+}
+.wx-switch.on { background: #1aad19; }   /* 微信绿 */
+.wx-switch.on .thumb { left: 22px; }
+.wx-switch.busy { opacity: 0.7; pointer-events: none; }
+
+/* ---------- 客户等级下拉框：右对齐 + 宽度贴内容 ---------- */
+.rk-select.tight {
+  flex: none;
+  width: 150px;
+  background-image: none;   /* 原生 select 自带三角箭头，去掉自定义的 */
+  padding-right: 8px;
+  box-shadow: none;         /* 常态不要蓝色光晕，focus 再加 */
+  border-color: var(--c-border-strong);
+}
+.rk-select.tight:focus {
+  border-color: var(--c-primary);
+  box-shadow: 0 0 0 2px rgba(29, 93, 228, 0.12);
+}
+.rk-select.tight:disabled { opacity: 0.6; cursor: not-allowed; }
+
+/* ---------- 标签行 ---------- */
+.tags-wrap { flex-wrap: wrap; gap: 6px; }
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11.5px;
+  padding: 2px 6px 2px 8px;
+  border-radius: 10px;
+  background: var(--c-primary-soft);
+  color: var(--c-primary-deep);
   border: 1px solid #b9d0ff;
+  line-height: 18px;
 }
-.chip-x {
+.tag-x {
   border: none; background: none; cursor: pointer;
-  font-size: 13px; line-height: 1; color: var(--c-primary-deep); padding: 0; opacity: 0.6;
+  font-size: 13px; line-height: 1; color: var(--c-primary-deep);
+  padding: 0 2px; opacity: 0.55;
+  border-radius: 50%;
+  transition: background 0.12s, opacity 0.12s, color 0.12s;
 }
-.chip-x:hover { opacity: 1; color: var(--c-danger); }
+.tag-x:hover { opacity: 1; color: var(--c-danger); background: rgba(229, 72, 77, 0.1); }
 
-.rk-actions { display: flex; align-items: center; gap: 8px; padding-top: 10px; }
-.rk-err { font-size: 11.5px; color: var(--c-warn); }
+.tag-input {
+  flex: 1;
+  min-width: 90px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+  border: 1px dashed var(--c-border-strong);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--c-text);
+  outline: none;
+}
+.tag-input:focus { border-style: solid; border-color: var(--c-primary); }
+.tag-input.busy { opacity: 0.6; }
 
-.rk-edit-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+.cnt { font-size: 11px; color: var(--c-text-sub); flex: none; }
+
+/* ---------- 编辑态输入框 / select ---------- */
 .rk-input {
-  flex: 1; min-width: 0; height: 28px; padding: 0 8px;
-  border: 1px solid var(--c-border); border-radius: var(--r-sm);
-  font-family: inherit; font-size: 12.5px; color: var(--c-text);
-  outline: none; background: #fff;
-  transition: border-color 0.15s, box-shadow 0.15s;
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--c-primary);
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--c-text);
+  outline: none;
+  background: #fff;
+  box-shadow: 0 0 0 2px rgba(29, 93, 228, 0.12);
 }
-.rk-input:focus { border-color: var(--c-primary); box-shadow: 0 0 0 2px rgba(29, 93, 228, 0.12); }
-.cnt { font-size: 11px; color: var(--c-text-sub); flex-shrink: 0; }
+.rk-input::placeholder { color: #9aa7bc; }
 
-.rk-quote { display: flex; align-items: center; gap: 8px; }
-.rk-quotes { display: flex; align-items: center; gap: 20px; padding: 8px 0; }
-.q-label { font-size: 12.5px; white-space: nowrap; }
-.hint { font-size: 11px; margin-left: auto; }
-
-/* 客户等级查看态标签 */
-.level-chip {
-  font-size: 11px; line-height: 20px; padding: 0 8px; border-radius: 3px;
-  border: 1px solid var(--c-border); background: #f1f3f7; color: var(--c-text-sub);
+/* ---------- 行内微 loading ---------- */
+.mini-loading {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--c-border-strong);
+  border-top-color: var(--c-primary);
+  border-radius: 50%;
+  animation: rk-spin 0.7s linear infinite;
+  flex: none;
 }
-.level-chip.vip_a { background: #fff3e6; color: #b35c00; border-color: #ffcf99; font-weight: 600; }
-.level-chip.vip_b { background: #fff7d6; color: #8a6d00; border-color: #ffe07a; font-weight: 600; }
-.level-chip.normal { background: #f1f3f7; color: var(--c-text-sub); border-color: var(--c-border); }
+@keyframes rk-spin { to { transform: rotate(360deg); } }
 
-.rk-level-select { min-width: 160px; }
-
-.rk-state { padding: 16px 0; color: var(--c-text-sub); font-size: 12px; }
+/* ---------- 底部状态 ---------- */
+.rk-err {
+  padding: 6px 16px 2px;
+  font-size: 12px;
+  color: var(--c-danger);
+}
+.rk-state { padding: 20px 16px; color: var(--c-text-sub); font-size: 12px; text-align: center; }
+.rk-state.err { color: var(--c-danger); }
 </style>

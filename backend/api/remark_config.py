@@ -282,10 +282,21 @@ def _save_config(scope, wxid, openid, body, sync_wechat=True):
         cfg.oe_detail_enabled = oe_detail
     db.session.commit()
 
-    # 客户等级变更 → 自动重算所有 pending/review 询价
+    # 客户等级变更 → 后台线程重算所有 pending/review 询价（不阻塞请求）
     if any("等级" in d for d in diff):
+        import threading
+        from backend.services.auto_quote import _app as flask_app
         from backend.services.quote_pricing import recompute_pending
-        recompute_pending()
+
+        def _bg_recompute():
+            with flask_app.app_context():
+                try:
+                    recompute_pending()
+                except Exception:  # noqa: BLE001
+                    logger.exception("后台重算客户等级影响的询价失败")
+
+        threading.Thread(target=_bg_recompute, daemon=True).start()
+        logger.info("客户等级已变更，后台线程启动重算询价")
     log_action(
         AuditModule.CONTACT, "保存备注设置",
         f"{'用户' if scope == SCOPE_USER else '群'} {anonymize.alias_of(wxid)}",
