@@ -134,24 +134,6 @@ async function onSave() {
     <div class="set-sec">
       <div class="sh">基础识别配置</div>
       <div class="sb">
-        <div class="set-row">
-          <div class="rl">
-            <div class="rt">AI 智能识别</div>
-          </div>
-          <label class="qq-switch sw">
-            <input v-model="aiOn" type="checkbox">
-            <span class="track"></span>
-          </label>
-        </div>
-        <div class="set-row">
-          <div class="rl">
-            <div class="rt">自动报价模式</div>
-          </div>
-          <div class="radio-group">
-            <span class="radio-pill" :class="{ on: quoteMode === 'preview' }" @click="quoteMode = 'preview'">仅侧边预览</span>
-            <span class="radio-pill" :class="{ on: quoteMode === 'auto' }" @click="quoteMode = 'auto'">自动发送</span>
-          </div>
-        </div>
         <div class="set-row col">
           <div class="rl">
             <div class="rt">配件黑名单</div>
