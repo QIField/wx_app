@@ -15,6 +15,11 @@ const routes = [
     component: () => import('../pages/QuoteDetailPage.vue'),
     props: (route) => ({ inquiryId: Number(route.params.id) || 0 }),
   },
+  {
+    path: '/launcher',
+    name: 'launcher',
+    component: () => import('../pages/LauncherPage.vue'),
+  },
 ]
 
 export const router = createRouter({
@@ -25,6 +30,11 @@ export const router = createRouter({
 /** 当前 path 是否是详情页路由（App.vue 用来决定渲染哪个顶层） */
 export function isDetailRoute() {
   return router.currentRoute.value.path.startsWith('/quote-detail/')
+}
+
+/** 当前 path 是否是拓展中心路由（App.vue 用来决定渲染哪个顶层） */
+export function isLauncherRoute() {
+  return router.currentRoute.value.path === '/launcher'
 }
 
 /** 从路由里提取询价 id */

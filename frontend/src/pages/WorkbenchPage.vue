@@ -30,6 +30,8 @@ const convListRef = ref(null) // ConvList 实例：用于触发未读定位
 const ringSettingsRef = ref(null) // 设置弹窗实例：左栏底部齿轮打开提示音选择
 const chatPanelRef = ref(null) // ChatPanel 实例：暴露 locateMessage 方法给拓展栏的 QuoteCard
 provide('chatPanelRef', chatPanelRef)
+/** ChatPanel / QuoteCard 跨视图调用 locateMessage 时需要先切回聊天视图 */
+provide('ensureChatView', () => { activeView.value = 'chat' })
 
 /* 左栏列表宽度：右缘 ±5px 悬停出拖拽光标，按住拖动实时调宽（220~420），松开持久化 */
 const { width: listWidth, bind: bindListWidth } = useBoundaryResize({
@@ -46,6 +48,13 @@ function onChatRailClick() {
   } else {
     activeView.value = 'chat'
   }
+}
+
+/** 打开拓展中心（新标签页） */
+function openLauncher() {
+  // 用完整 URL 构造，避免相对路径在某些浏览器/iframe 场景下不生效
+  const url = `${location.origin}/launcher`
+  window.open(url, '_blank', 'noopener,noreferrer')
 }
 
 onMounted(async () => {
@@ -82,6 +91,13 @@ watch(() => chat.activeOpenid, () => { contacts.load() })
         <button v-if="me.role !== 'agent'" class="icon-btn back-btn" title="返回管理后台" aria-label="返回管理后台" @click="emit('back')">
           <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
           <span>返回后台</span>
+        </button>
+        <!-- 拓展按钮：九宫格图标，点击打开新标签页 -->
+        <button class="icon-btn launcher-btn" title="拓展中心" aria-label="拓展中心" @click="openLauncher">
+          <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
+          </svg>
         </button>
         <div class="user-chip">
           <div class="user-avatar num">{{ me.name.slice(0, 1) }}</div>
@@ -128,9 +144,13 @@ watch(() => chat.activeOpenid, () => { contacts.load() })
         </aside>
       </div>
       <main class="col-main">
-        <ChatPanel v-if="activeView === 'chat'" ref="chatPanelRef" />
-        <ContactDetail v-else-if="activeView === 'contacts'" @enter-chat="activeView = 'chat'" />
-        <HelpCenter v-else />
+        <!-- 全部用 v-show 保持常驻：ChatPanel 会被 QuoteCard（右侧拓展栏）通过 inject 调用 locateMessage，
+             若 ChatPanel 被 v-if 销毁（activeView !== 'chat' 时），chatPanelRef.value 为 null，
+             QuoteCard 点击"定位聊天气泡"就会直接短路 return，表现为"没反应"。v-show 只切 display，
+             不毁生命周期，ChatPanel 常驻内存随时可被跨视图调用。 -->
+        <ChatPanel v-show="activeView === 'chat'" ref="chatPanelRef" />
+        <ContactDetail v-show="activeView === 'contacts'" @enter-chat="activeView = 'chat'" />
+        <HelpCenter v-show="activeView === 'help'" />
       </main>
       <!-- 右侧扩展栏：帮助视图时隐藏 -->
       <InfoColumn v-if="activeView !== 'help'" />
@@ -269,6 +289,26 @@ watch(() => chat.activeOpenid, () => { contacts.load() })
   color: #fff;
   box-shadow: 0 0 8px rgba(229, 72, 77, 0.45);
 }
+/* 拓展按钮：九宫格图标，磨砂玻璃风格，悬停品牌蓝辉光 */
+.launcher-btn {
+  width: 30px; height: 30px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.7);
+  cursor: pointer;
+  transition: all 0.18s;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.15);
+}
+.launcher-btn:hover {
+  background: rgba(29, 93, 228, 0.4);
+  border-color: rgba(160, 195, 255, 0.6);
+  color: #fff;
+  box-shadow: 0 0 10px rgba(29, 93, 228, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transform: translateY(-1px);
+}
+.launcher-btn:active { transform: translateY(0) scale(0.95); }
 .left { display: flex; align-items: center; gap: 16px; min-width: 0; }
 
 .layout {

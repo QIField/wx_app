@@ -12,7 +12,7 @@ import DevicesPage from './pages/admin/DevicesPage.vue'
 import OrgsPage from './pages/admin/OrgsPage.vue'
 import LogsPage from './pages/admin/LogsPage.vue'
 import ForceChangePassword from './components/ForceChangePassword.vue'
-import { isDetailRoute } from './router'
+import { isDetailRoute, isLauncherRoute } from './router'
 
 const booted = ref(false)
 const me = ref(null)          // 当前登录人（/api/auth/me）
@@ -74,8 +74,8 @@ function onLoggedOut() {
 </script>
 
 <template>
-  <!-- 详情页路由（新开标签）：独立全屏渲染，不走工作台分流 -->
-  <router-view v-if="booted && isDetailRoute()" />
+  <!-- 详情页/拓展中心路由（新开标签）：独立全屏渲染，不走工作台分流 -->
+  <router-view v-if="booted && (isDetailRoute() || isLauncherRoute())" />
 
   <template v-else>
     <LoginPage v-if="booted && view === 'login'" @logged-in="onLoggedIn" />
