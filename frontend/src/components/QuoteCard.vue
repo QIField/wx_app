@@ -106,8 +106,6 @@ const statusChip = computed(() => {
 })
 
 /* ============= 基础字段 ============= */
-const WXID_RE = /^[a-zA-Z0-9_-]+$/
-function isWechatId(s) { return s && WXID_RE.test(s) && /[a-zA-Z]/.test(s) }
 
 /** 询价单号：Q-MMDD-DDDD */
 const inquiryNo = computed(() => {
@@ -119,16 +117,14 @@ const inquiryNo = computed(() => {
   return mmdd ? `Q-${mmdd}-${String(seq).padStart(4, '0')}` : `Q-${String(seq).padStart(4, '0')}`
 })
 
-/** 询价人（群聊显示"群 · 成员"，私聊显示姓名，过滤 wxid） */
+/** 询价人（群聊显示"群 · 成员"，私聊显示姓名。后端已保证 sender_name 不含 wxid 原文） */
 const customerLabel = computed(() => {
   const convName = p.value.conversation_name || ''
   const sender = p.value.sender_name || ''
-  const cleanConv = isWechatId(convName) ? '' : convName
-  const cleanSender = isWechatId(sender) ? '' : sender
-  const isGroup = p.value.chat_type === 2 || (p.value.chat_type === 1 && cleanConv && cleanConv !== cleanSender)
-  if (isGroup && cleanConv && cleanSender) return `${cleanConv} · ${cleanSender}`
-  if (isGroup && cleanConv) return cleanConv
-  return cleanSender || cleanConv || sender || convName || '未识别'
+  const isGroup = p.value.chat_type === 2 || (p.value.chat_type === 1 && convName && convName !== sender)
+  if (isGroup && convName && sender) return `${convName} · ${sender}`
+  if (isGroup && convName) return convName
+  return sender || convName || '未识别'
 })
 
 /** 完整日期时间（不是只有 hh:mm） */
