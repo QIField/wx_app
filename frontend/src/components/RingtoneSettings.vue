@@ -131,7 +131,6 @@ onMounted(async () => {
                 <div class="name">
                   {{ r.name }}
                   <span v-if="r.isDefault" class="tag def">默认</span>
-                  <span v-if="r.id === current" class="tag cur">当前</span>
                 </div>
                 <div class="desc">{{ r.desc }}</div>
               </div>
@@ -173,7 +172,7 @@ onMounted(async () => {
 }
 @keyframes m-fade { from { opacity: 0; } to { opacity: 1; } }
 .modal {
-  width: 400px;
+  width: 480px;
   max-width: calc(100vw - 32px);
   max-height: calc(100vh - 64px);
   overflow: auto;
