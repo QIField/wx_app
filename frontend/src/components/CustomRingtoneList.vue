@@ -6,7 +6,7 @@
 import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { deleteRingtone, fetchRingtones, uploadRingtone } from '../api'
-import { setCustomRingtones } from '../utils/ringtones'
+import { CUSTOM_PREFIX, setCustomRingtones } from '../utils/ringtones'
 import { refreshRingtone } from '../utils/notify'
 
 const props = defineProps({
@@ -18,7 +18,7 @@ const emit = defineEmits(['preview', 'select', 'deleted'])
 const ALLOWED_EXTS = ['mp3', 'm4a', 'wav', 'ogg']
 const MAX_BYTES = 5 * 1024 * 1024
 
-const rows = ref([]) // 后端行数组（裸 id，展示用；选择时拼 cid）
+const rows = ref([]) // 后端行数组（每条含 cid = 'custom:' + id，模板直接用）
 const uploading = ref(false)
 const pendingDelId = ref('') // 待二次确认删除的行 id
 let delConfirmTimer = null
@@ -27,11 +27,11 @@ const fileInput = ref(null)
 
 onMounted(load)
 
-/** 拉取列表 → 写铃声缓存 → 校正当前铃声（存的自定义铃声被删时回退默认）。 */
+/** 拉取列表 → 给每条补 cid → 写铃声缓存 → 校正当前铃声。 */
 async function load() {
   try {
     const data = await fetchRingtones()
-    rows.value = data || []
+    rows.value = (data || []).map((r) => ({ ...r, cid: CUSTOM_PREFIX + r.id }))
     setCustomRingtones(rows.value)
     refreshRingtone()
   } catch (e) {
@@ -134,7 +134,6 @@ function fmtSize(n) {
         <div class="meta">
           <div class="name">
             {{ r.name }}
-            <span v-if="current === r.cid" class="tag cur">当前</span>
           </div>
           <div class="desc">{{ r.fmt.toUpperCase() }} · {{ fmtSize(r.size) }}</div>
         </div>
