@@ -78,36 +78,62 @@ def sync_once(app):
 
 
 def sync_device(openid):
-    """同步单台设备，返回 (待广播的新消息列表, 撤回事件列表)，commit 已完成。"""
-    cursor = _get_cursor(openid)
-    params = {
-        "start_create_time": cursor.last_sync_time.strftime("%Y-%m-%d %H:%M:%S"),
-        "page": 1,
-        "page_size": PAGE_SIZE,
-    }
-    try:
-        body = middle_client.call("messag_api", "get_message", params, uuid=False, openid=openid)
-    except Exception:
-        db.session.rollback()  # 拉取失败：游标不动，下一轮重来
-        return [], []
+    """同步单台设备，返回 (待广播的新消息列表, 撤回事件列表)，commit 已完成。
 
-    items = _extract_messages(body)
+    翻页拉取直到遇到"空页"或"本页全部重复"为止。
+    中间方返回是「全网最新 100 条一页」，不是按 start_create_time 增量切，
+    所以小群消息会被大群挤到后面页，必须翻。
+    """
+    cursor = _get_cursor(openid)
+    since_str = cursor.last_sync_time.strftime("%Y-%m-%d %H:%M:%S")
     latest = cursor.last_sync_time
-    pushed = []   # 本轮新入库的消息，commit 后统一广播
-    revokes = []  # 本轮命中的撤回事件（原消息已打标），commit 后广播
-    group_event_groups = set()  # 群事件涉及的群 wxid（去重）
-    for item in items:
-        fields = _normalize(item, openid)
-        if fields is None:
-            continue
-        if fields.get("group_event"):
-            group_event_groups.add(fields["peer_wxid"])
-        saved = _save_message(openid, item, revokes, _fields=fields)
-        if saved is None:
-            continue
-        pushed.append(saved)
-        if saved["create_time"] > latest:
-            latest = saved["create_time"]
+    pushed = []
+    revokes = []
+    group_event_groups = set()
+    MAX_PAGES = 20  # 单设备单轮最多翻 2000 条，防中间方异常无限循环
+
+    for page in range(1, MAX_PAGES + 1):
+        params = {
+            "start_create_time": since_str,
+            "page": page,
+            "page_size": PAGE_SIZE,
+        }
+        try:
+            body = middle_client.call("messag_api", "get_message", params, uuid=False, openid=openid)
+        except Exception:
+            db.session.rollback()  # 拉取失败：游标不动，下一轮重来
+            return [], []
+
+        items = _extract_messages(body)
+        if not items:
+            break
+
+        page_oldest_time = min(
+            t for t in (_parse_time(it.get("create_time")) for it in items) if t is not None
+        ) if items else None
+        page_new_count = 0
+        for item in items:
+            fields = _normalize(item, openid)
+            if fields is None:
+                continue
+            if fields.get("group_event"):
+                group_event_groups.add(fields["peer_wxid"])
+            saved = _save_message(openid, item, revokes, _fields=fields)
+            if saved is None:
+                continue  # 重复消息/noise 等内部兜底跳过
+            pushed.append(saved)
+            page_new_count += 1
+            if saved["create_time"] > latest:
+                latest = saved["create_time"]
+
+        # 停止条件（任一命中即停）：
+        # 1) 本页返回条数 < page_size → 中间方已经到底，后面没了
+        # 2) 本页最老消息 <= 游标 → 全是已同步的旧消息
+        # 3) page > 1 且本页 0 条新入库 → 全重复，增量收完
+        if len(items) < PAGE_SIZE \
+                or (page_oldest_time is not None and page_oldest_time <= cursor.last_sync_time) \
+                or (page > 1 and page_new_count == 0):
+            break
 
     cursor.last_sync_time = latest
     db.session.commit()

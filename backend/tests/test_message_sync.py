@@ -234,6 +234,9 @@ def test_sync_multi_device_isolated(app, monkeypatch):
 
     def fake_call(module, action, params=None, uuid=None, openid=""):
         calls.append(openid)
+        # 模拟中间方：page=1 返回消息，page>1 返回空
+        if params and params.get("page", 1) > 1:
+            return make_body([])
         return bodies[openid]
 
     monkeypatch.setattr(message_sync.middle_client, "call", fake_call)
