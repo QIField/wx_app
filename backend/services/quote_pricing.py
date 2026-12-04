@@ -31,6 +31,15 @@ _YEAR_RE = re.compile(r"(?:19|20)\d{2}")
 _DISP_RE = re.compile(r"\d\.\d\s?[TtLl]")
 
 
+def _price_or_inf(val):
+    """把任意类型的价格值安全转成 float；无效或 ≤0 返回 inf（排序时排最末）。"""
+    try:
+        f = float(val or 0)
+        return f if f > 0 else float("inf")
+    except (TypeError, ValueError):
+        return float("inf")
+
+
 # ---------- 编排入口 ----------
 
 
@@ -152,11 +161,12 @@ def rebuild_quote_text(row, price=None):
 
 
 def rebuild_quote_text_with_override(row, price=None):
-    """重建话术（支持 child 级开思价改价 + 顶层 item.final_price 覆盖）。优先级：
+    """重建话术（支持 child 级开思价改价 + 顶层 item.final_price 覆盖 + 手动报价）。优先级：
       1. override_pricing.child_overrides — child 级 retail_price 改价 → 自动重算 sell_price
       2. override_pricing.items          — 顶层 item.final_price 覆盖
-      3. body.price                      — QuoteCard 顶栏单卡改价 → 只改首件
-      4. 原始话术（都没改就原样返回）
+      3. override_pricing.manual_quotes  — 手动报价 { [oe]: [{brand_name, price, remark, oe}] }
+      4. body.price                      — QuoteCard 顶栏单卡改价 → 只改首件
+      5. 原始话术（都没改就原样返回）
     """
     ov = row.override_pricing or {}
     r = row.price_json or {}
@@ -190,13 +200,17 @@ def rebuild_quote_text_with_override(row, price=None):
         if merged_total > 0:
             pricing["final_price"] = f"{round(merged_total, 2):.2f}"
 
-    if child_overrides or ov_items:
+    # 优先级 3：override_pricing.manual_quotes（手动报价）
+    manual_quotes = ov.get("manual_quotes") if isinstance(ov.get("manual_quotes"), dict) else None
+
+    if child_overrides or ov_items or manual_quotes:
         pricing["items"] = pitems
-        pricing["text"] = _quote_text(row, r.get("car"), pitems, pricing.get("level"), pricing.get("rate"))
+        pricing["text"] = _quote_text(row, r.get("car"), pitems, pricing.get("level"), pricing.get("rate"),
+                                      manual_quotes=manual_quotes)
         row.price_json = {**r, "pricing": pricing}
         return pricing["text"]
 
-    # 优先级 3：body.price（单卡顶栏改价，兼容旧入口）
+    # 优先级 4：body.price（单卡顶栏改价，兼容旧入口）
     if price is not None:
         return rebuild_quote_text(row, price)
 
@@ -669,8 +683,9 @@ def _fmt_price(p):
     return f"¥{v:.0f}"
 
 
-def _quote_text(row, car, items, level=None, rate=None):
-    """话术模板（2026-11-21 V7）：品牌按 sell_price 升序，品牌名+产品名+价格三列对齐。
+def _quote_text(row, car, items, level=None, rate=None, manual_quotes=None):
+    """话术模板（2026-12-04 V8）：品牌按 sell_price 升序，品牌名+产品名+价格三列对齐。
+    新增手动报价支持：每个配件的手动报价追加在品牌报价之后，按价格升序，空字段跳过。
 
     ────────────────── 头部 ──────────────────
     @真实名称 + VIN + 车型（saleModelName 已含品牌则不再重复拼接）
@@ -679,14 +694,7 @@ def _quote_text(row, car, items, level=None, rate=None):
     ★n、{oe_name 或 product_name} ({oe})
     ① {brand}[({product_name 若 ≠ brand 且 ≠ title})]    {sell}
     ② ...
-
-    改动（对比 V5）：
-    - 分隔线 10→16 字符；品牌行无缩进
-    - 品牌按 sell_price 升序排序
-    - ★块间加空行（首块除外）
-    - 无 product 的 item 也显示 ★标题 + OE
-    - 括号条件恢复 V5：p_name != brand AND p_name != title 才追加
-    - 每个 ★块内按 brand_display 最大宽度左填充，价格列对齐
+    [手动报价追加区（品牌｜¥价格｜备注｜OE，空字段跳过，按价格升序）]
     """
     rate = rate or 1.0
     blocks = []
@@ -762,18 +770,15 @@ def _quote_text(row, car, items, level=None, rate=None):
                   or "")
             blocks.append(f"★{n}、{title} ({oe})")
 
-            # 有产品档案 → 列出品牌报价（按我方报价升序 + 价格列对齐）；无档案 → 标题后结束
+            # 合并系统品牌报价 + 手动报价 → 统一按价格升序排序
+            item_oe = str(it.get("oe") or "").strip()
+            all_rows = []  # [(price_float_or_inf, display_line)]
+
+            # —— 系统品牌报价（product.child）——
             child = p.get("child") or []
             if child:
-                def _sort_key(c):
-                    try:
-                        return float(c.get("sell_price") or 0)
-                    except (TypeError, ValueError):
-                        return float("inf")
-                child_sorted = sorted(child, key=_sort_key)
+                child_sorted = sorted(child, key=lambda c: _price_or_inf(c.get("sell_price")))
 
-                # 先算所有品牌行，拿到最大 brand_display 宽度用于对齐
-                rows = []  # [(brand_display, sell, oe_match_tag), ...]
                 for c in child_sorted:
                     brand = (c.get("brand_name") or "").strip()
                     if not brand:
@@ -781,32 +786,54 @@ def _quote_text(row, car, items, level=None, rate=None):
                     sell = c.get("sell_price_fmt") or ""
                     if not sell:
                         continue
-                    # 名称优先用 quote_product_remark（开思自定义备注名），
-                    # 为空则不显示名称段 —— 直接品牌｜¥价格
+                    # 渲染行：品牌｜[备注｜]¥价格[|OE标记]
                     remark = (c.get("quote_product_remark") or "").strip()
-                    if remark:
-                        brand_display = f"{brand}｜{remark}｜"
-                    else:
-                        brand_display = f"{brand}｜"
-                    # OE 一致性标识：|替换 / |对号（oe_match=diff→替换, match→对号）
-                    oe_match = c.get("oe_match")  # "diff" / "match" / None
+                    brand_display = f"{brand}｜{remark}｜" if remark else f"{brand}｜"
+                    # OE 一致性标识
+                    oe_match = c.get("oe_match")
+                    oe_tag = ""
                     if oe_match:
                         oe_raw = (c.get("oe") or "").strip()
-                        if oe_detail_enabled and oe_raw:
-                            # 开关开：直接展示接口返回的原始 OE 号，"替换/对号"标记藏掉
-                            oe_tag = oe_raw
-                        else:
-                            oe_tag = "替换" if oe_match == "diff" else "对号"
-                    else:
-                        oe_tag = ""
-                    rows.append((brand_display, sell, oe_tag))
-                    if len(rows) >= 10:
-                        break
-
-                # 输出：品牌｜产品名｜¥价格[|替换/|对号]
-                shown = 0
-                for bd, sell, oe_tag in rows:
+                        oe_tag = oe_raw if (oe_detail_enabled and oe_raw) else ("替换" if oe_match == "diff" else "对号")
                     suffix = f"｜{oe_tag}" if oe_tag else ""
-                    blocks.append(f"{circles[shown]} {bd}{sell}{suffix}")
+                    line = f"{brand_display}{sell}{suffix}"
+                    all_rows.append((_price_or_inf(c.get("sell_price")), line))
+
+            # —— 手动报价 ——
+            if manual_quotes and item_oe and item_oe in manual_quotes:
+                mq_list = manual_quotes[item_oe]
+                if isinstance(mq_list, list):
+                    for mq in mq_list:
+                        brand = str(mq.get("brand_name") or "").strip()
+                        price = mq.get("price")
+                        remark = str(mq.get("remark") or "").strip()
+                        mq_oe = str(mq.get("oe") or "").strip()
+                        if not brand and not price:
+                            continue
+                        sort_price = _price_or_inf(price)
+                        # 构建渲染行：品牌｜¥价格｜备注｜OE，空字段跳过
+                        parts = []
+                        if brand:
+                            parts.append(brand)
+                        if sort_price != float("inf"):
+                            parts.append(f"¥{sort_price:.0f}")
+                        if remark:
+                            parts.append(remark)
+                        if mq_oe:
+                            parts.append(f"OE{mq_oe}")
+                        if not parts:
+                            continue
+                        all_rows.append((sort_price, "｜".join(parts)))
+
+            # 统一排序：按 price 升序（inf 排最后 = 无价格在最下方）
+            all_rows.sort(key=lambda x: x[0])
+
+            # 输出
+            shown = 0
+            for _, line in all_rows[:10]:
+                if shown < len(circles):
+                    blocks.append(f"{circles[shown]} {line}")
                     shown += 1
+                else:
+                    blocks.append(f"• {line}")
     return "\n".join(blocks)

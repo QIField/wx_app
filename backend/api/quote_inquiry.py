@@ -123,6 +123,11 @@ def save_override(inquiry_id):
 
     has_child = _apply_child_overrides(pitems, body.get("child_overrides") or [], rate)
 
+    # 手动报价（manual_quotes）：{ [oe]: [{ brand_name, price, remark, oe }] }
+    # 关键：区分「没传这个字段」和「传了空 dict 表示要清空」两种情况
+    has_manual_field = "manual_quotes" in body
+    manual_quotes = body.get("manual_quotes") if has_manual_field else None
+
     # 顶层 item final_price 覆盖（兼容旧调用 + 汇总联动）
     items = body.get("items")
     cleaned = []
@@ -153,16 +158,20 @@ def save_override(inquiry_id):
             if merged_total > 0:
                 pricing["final_price"] = f"{round(merged_total, 2):.2f}"
 
-    if not has_child and not cleaned:
+    if not has_child and not cleaned and not has_manual_field:
         return jsonify(code=400, msg="没有有效改价项"), 400
 
     # 存 override_pricing（send 时 rebuild 的输入）
-    row.override_pricing = {"items": cleaned, "child_overrides": body.get("child_overrides") or []}
+    ov = {"items": cleaned, "child_overrides": body.get("child_overrides") or []}
+    if has_manual_field:
+        ov["manual_quotes"] = manual_quotes or {}
+    row.override_pricing = ov
 
     pricing["items"] = pitems
-    # 重建话术（items 和 child 都可能变了）
+    # 重建话术（items、child、手动报价都可能变了）
     pricing["text"] = _quote_text(row, r.get("car"), pitems,
-                                                 pricing.get("level"), rate)
+                                                 pricing.get("level"), rate,
+                                                 manual_quotes=manual_quotes if has_manual_field else None)
     r["pricing"] = pricing
     row.price_json = r
 
@@ -379,6 +388,7 @@ def _inquiry_json(row, conv):
         "status": row.status,
         "status_label": QuoteInquiry.STATUS_LABELS.get(row.status, "未知"),
         "price_json": row.price_json,
+        "override_pricing": row.override_pricing or {},
         "sent_at": row.sent_at.strftime("%Y-%m-%d %H:%M:%S") if row.sent_at else None,
         "created_at": row.created_at.strftime("%Y-%m-%d %H:%M:%S") if row.created_at else None,
     }

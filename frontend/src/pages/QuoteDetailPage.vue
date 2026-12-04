@@ -170,6 +170,158 @@ async function saveAllOverrides() {
   }
 }
 
+/* ---------- 手动报价（manual quotes）---------- */
+// 从后端 override_pricing.manual_quotes 加载已有手动报价
+const existingManualQuotes = computed(() => {
+  const ov = inquiry.value?.override_pricing || {}
+  return ov.manual_quotes || {}
+})
+
+// 本地可编辑的手动报价：{ [oe]: [{ brand_name, price, remark, oe, _local_id }] }
+// _local_id 用于前端 key，防止添加新行时 Vue 复用错误
+const localManualQuotes = ref({})
+
+// 初始化 watch：只在 mount 时从服务器加载一次，之后由前端维护，避免并发保存时旧响应复活已删除项
+let mqInitialized = false
+watch(existingManualQuotes, (val) => {
+  if (mqInitialized) return  // 后续服务器返回的旧值不再覆盖本地
+  // 深拷贝 + 添加 _local_id
+  const next = {}
+  for (const [oe, list] of Object.entries(val)) {
+    next[oe] = list.map((q, i) => ({ ...q, _local_id: `mq-${oe}-${i}` }))
+  }
+  localManualQuotes.value = next
+  mqInitialized = true
+}, { immediate: true })
+
+// 正在编辑的手动报价表单状态：{ [oe]: { editing: bool, form: {...} } }
+const mqEditing = ref({})
+
+function startAddManualQuote(oe) {
+  mqEditing.value[oe] = {
+    editing: true,
+    form: { brand_name: '', price: '', remark: '', oe: '' }
+  }
+}
+
+function cancelAddManualQuote(oe) {
+  delete mqEditing.value[oe]
+}
+
+function addManualQuote(oe) {
+  const form = mqEditing.value[oe]?.form
+  if (!form) return
+  // 至少要有品牌或价格
+  if (!form.brand_name?.trim() && !form.price) {
+    ElMessage.warning('请填写品牌或价格')
+    return
+  }
+  // 校验价格
+  let priceNum = ''
+  if (form.price) {
+    const n = Number(form.price)
+    if (Number.isNaN(n) || n < 0) {
+      ElMessage.warning('价格无效')
+      return
+    }
+    priceNum = n > 0 ? n.toFixed(2) : ''
+  }
+  const newQuote = {
+    brand_name: form.brand_name?.trim() || '',
+    price: priceNum,
+    remark: form.remark?.trim() || '',
+    oe: form.oe?.trim() || '',
+    _local_id: `mq-new-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+  }
+  // 添加到 localManualQuotes
+  if (!localManualQuotes.value[oe]) localManualQuotes.value[oe] = []
+  localManualQuotes.value[oe] = [...localManualQuotes.value[oe], newQuote]
+  // 清空表单但保持编辑状态（方便继续添加）
+  mqEditing.value[oe].form = { brand_name: '', price: '', remark: '', oe: '' }
+  // 触发保存
+  saveManualQuotes()
+}
+
+function removeManualQuote(oe, localId) {
+  const list = localManualQuotes.value[oe]
+  if (!list) return
+  // 先改本地（即时响应）
+  const next = list.filter(q => q._local_id !== localId)
+  if (next.length === 0) {
+    const copy = { ...localManualQuotes.value }
+    delete copy[oe]
+    localManualQuotes.value = copy
+  } else {
+    localManualQuotes.value = { ...localManualQuotes.value, [oe]: next }
+  }
+  // 触发保存
+  saveManualQuotes()
+}
+
+// 按价格排序的手动报价列表（用于展示）
+function sortedManualQuotes(oe) {
+  const list = localManualQuotes.value[oe] || []
+  return [...list].sort((a, b) => {
+    const ap = Number(a.price || 0)
+    const bp = Number(b.price || 0)
+    // 有价格的在前，升序；无价格的放最后
+    if (ap <= 0 && bp > 0) return 1
+    if (ap > 0 && bp <= 0) return -1
+    return ap - bp
+  })
+}
+
+// debounce 保存手动报价 + 请求序号防竞态
+let mqSaveTimer = null
+let mqSaveSeq = 0  // 每次发送请求递增，只接受最新序号的响应
+function saveManualQuotes() {
+  clearTimeout(mqSaveTimer)
+  mqSaveTimer = setTimeout(() => {
+    // 构造 payload（去掉 _local_id）——只用当前本地状态，不从服务器旧值合，避免竞态污染
+    const payload = {}
+    for (const [oe, list] of Object.entries(localManualQuotes.value)) {
+      const cleaned = list.map(({ _local_id, ...rest }) => rest)
+        .filter(q => q.brand_name || q.price)
+      if (cleaned.length) payload[oe] = cleaned
+    }
+
+    // 保留服务器已有的 child_overrides / items（其他模块的改价），只替换 manual_quotes
+    const existing = inquiry.value?.override_pricing || {}
+    const body = {}
+    if (existing.child_overrides?.length) body.child_overrides = existing.child_overrides
+    if (existing.items?.length) body.items = existing.items
+    body.manual_quotes = payload  // 空 dict {} 也必须发——告诉后端"用户清空了"
+
+    // 递增请求序号，标记这是最新请求
+    const thisSeq = ++mqSaveSeq
+
+    saveQuoteOverride(data.value.id, body).then((resp) => {
+      // 竞态防护：如果不是最新请求的响应，直接丢弃
+      if (thisSeq !== mqSaveSeq) return
+      if (resp) {
+        // 话术模板从服务器返回的 price_json 读（权威值）
+        inquiry.value = { ...inquiry.value, price_json: resp.price_json || inquiry.value.price_json }
+        // override_pricing 也从服务器读（但不再反向同步 localManualQuotes）
+        if (resp.override_pricing) {
+          inquiry.value = { ...inquiry.value, override_pricing: resp.override_pricing }
+        }
+      }
+    }).catch((e) => {
+      if (thisSeq !== mqSaveSeq) return  // 过期失败也忽略
+      // 最后兜底：话术没刷新就重新拉一次详情
+      console.warn('手动报价保存失败，尝试重新加载：', e.message || e)
+      fetchQuoteInquiry(data.value.id).then((fresh) => {
+        if (fresh) {
+          inquiry.value = fresh
+          mqInitialized = false  // 允许 watch 重新从服务器同步一次（最终兜底）
+        }
+      }).catch(() => {
+        ElMessage.error('手动报价保存失败：' + (e.message || e))
+      })
+    })
+  }, 600)  // 600ms debounce
+}
+
 /* ---------- 开思价（retail_price）改价 debounce ---------- */
 let retailDebounce = null
 
@@ -459,6 +611,82 @@ async function openExplosion(it) {
                             <div class="pd-stat-label">库存</div>
                             <div class="pd-stat-value num">{{ c.stock != null ? c.stock : '—' }}</div>
                           </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- 手动报价区 -->
+                    <div class="pd-manual">
+                      <div class="pd-manual-head">
+                        <span class="pd-manual-title">
+                          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                          手动报价
+                        </span>
+                        <button
+                          class="pd-manual-add"
+                          @click="startAddManualQuote(it.oe)"
+                          v-if="!mqEditing[it.oe]?.editing"
+                        >+ 添加</button>
+                      </div>
+
+                      <!-- 已添加的手动报价列表（按价格排序） -->
+                      <div class="pd-mq-list" v-if="sortedManualQuotes(it.oe).length">
+                        <div
+                          v-for="mq in sortedManualQuotes(it.oe)"
+                          :key="mq._local_id"
+                          class="pd-mq-item"
+                        >
+                          <div class="pd-mq-content">
+                            <span class="pd-mq-brand">{{ mq.brand_name || '—' }}</span>
+                            <span v-if="mq.price" class="pd-mq-price num">¥{{ Number(mq.price).toFixed(0) }}</span>
+                            <span v-if="mq.remark" class="pd-mq-remark">{{ mq.remark }}</span>
+                            <span v-if="mq.oe" class="pd-mq-oe num">OE {{ mq.oe }}</span>
+                          </div>
+                          <button class="pd-mq-del" @click="removeManualQuote(it.oe, mq._local_id)" title="删除">
+                            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                          </button>
+                        </div>
+                      </div>
+
+                      <!-- 添加表单 -->
+                      <div class="pd-mq-form" v-if="mqEditing[it.oe]?.editing">
+                        <div class="pd-mq-row">
+                          <input
+                            class="pd-mq-input"
+                            type="text"
+                            placeholder="品牌（必填）"
+                            v-model="mqEditing[it.oe].form.brand_name"
+                            @keyup.enter="addManualQuote(it.oe)"
+                          />
+                          <input
+                            class="pd-mq-input num"
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            placeholder="价格"
+                            v-model="mqEditing[it.oe].form.price"
+                            @keyup.enter="addManualQuote(it.oe)"
+                          />
+                        </div>
+                        <div class="pd-mq-row">
+                          <input
+                            class="pd-mq-input"
+                            type="text"
+                            placeholder="备注（选填）"
+                            v-model="mqEditing[it.oe].form.remark"
+                            @keyup.enter="addManualQuote(it.oe)"
+                          />
+                          <input
+                            class="pd-mq-input"
+                            type="text"
+                            placeholder="OE（选填）"
+                            v-model="mqEditing[it.oe].form.oe"
+                            @keyup.enter="addManualQuote(it.oe)"
+                          />
+                        </div>
+                        <div class="pd-mq-actions">
+                          <button class="pd-mq-btn-ok" @click="addManualQuote(it.oe)">添加</button>
+                          <button class="pd-mq-btn-cancel" @click="cancelAddManualQuote(it.oe)">取消</button>
                         </div>
                       </div>
                     </div>
@@ -1094,6 +1322,147 @@ async function openExplosion(it) {
 }
 .pd-stat-input[type=number] { -moz-appearance: textfield; }
 .pd-unknown { color: var(--c-text-muted); font-family: var(--f-num); font-size: 12px; }
+
+/* ===== 手动报价区 ===== */
+.pd-manual {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--c-border-strong);
+}
+.pd-manual-head {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-bottom: 8px;
+}
+.pd-manual-title {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11px; font-weight: 600;
+  color: var(--c-text-sub);
+  letter-spacing: 0.3px;
+}
+.pd-manual-title svg { color: var(--c-primary); }
+.pd-manual-add {
+  display: inline-flex; align-items: center; gap: 3px;
+  font-size: 11px; font-weight: 500;
+  padding: 3px 10px; border-radius: 4px;
+  border: 1px dashed var(--c-border-strong);
+  background: transparent;
+  color: var(--c-text-sub);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.pd-manual-add:hover {
+  border-color: var(--c-primary);
+  color: var(--c-primary);
+  background: var(--c-primary-soft);
+}
+
+/* 手动报价列表 */
+.pd-mq-list {
+  display: flex; flex-direction: column; gap: 4px;
+  margin-bottom: 6px;
+}
+.pd-mq-item {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 5px 10px;
+  background: var(--c-primary-soft);
+  border: 1px solid rgba(232, 32, 22, 0.15);
+  border-radius: 5px;
+  font-size: 12px;
+}
+.pd-mq-content {
+  display: inline-flex; align-items: center; gap: 8px;
+  min-width: 0; flex: 1;
+}
+.pd-mq-brand {
+  font-weight: 600;
+  color: var(--c-text);
+}
+.pd-mq-price {
+  font-weight: 700;
+  color: var(--c-primary);
+}
+.pd-mq-remark {
+  color: var(--c-text-sub);
+}
+.pd-mq-oe {
+  font-size: 11px;
+  color: var(--c-text-muted);
+}
+.pd-mq-del {
+  width: 20px; height: 20px;
+  display: flex; align-items: center; justify-content: center;
+  border: none; background: transparent;
+  color: var(--c-text-muted);
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.15s;
+  flex-shrink: 0;
+}
+.pd-mq-del:hover {
+  background: var(--c-danger);
+  color: #fff;
+}
+
+/* 添加表单 */
+.pd-mq-form {
+  background: var(--c-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  padding: 10px;
+}
+.pd-mq-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.pd-mq-row:last-of-type { margin-bottom: 8px; }
+.pd-mq-input {
+  width: 100%;
+  font-size: 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--c-border);
+  border-radius: 5px;
+  background: var(--c-surface);
+  color: var(--c-text);
+  outline: none;
+  transition: border-color 0.15s;
+  box-sizing: border-box;
+}
+.pd-mq-input:focus {
+  border-color: var(--c-primary);
+}
+.pd-mq-input::placeholder {
+  color: var(--c-text-muted);
+}
+.pd-mq-actions {
+  display: flex; justify-content: flex-end; gap: 6px;
+}
+.pd-mq-btn-ok {
+  font-size: 11px; font-weight: 600;
+  padding: 5px 14px;
+  border: none;
+  border-radius: 5px;
+  background: var(--c-primary);
+  color: #fff;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.pd-mq-btn-ok:hover { background: var(--c-primary-deep); }
+.pd-mq-btn-cancel {
+  font-size: 11px; font-weight: 500;
+  padding: 5px 12px;
+  border: 1px solid var(--c-border-strong);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--c-text-sub);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.pd-mq-btn-cancel:hover {
+  border-color: var(--c-text-muted);
+  color: var(--c-text);
+}
 
 .num { font-family: var(--f-num); }
 
