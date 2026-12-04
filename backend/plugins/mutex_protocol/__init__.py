@@ -74,6 +74,10 @@ def init_app(app, *, backend: str = "auto", redis_client=None, db=None) -> None:
             _initialized = True
             _backend = name
             app.logger.info("🔐 MutexProtocol 已初始化 (backend=%s)", name)
+
+            # 启动时从 DB 锁表恢复 Leader 心跳（进程重启后心跳守护线程全死，
+            # DB 锁还在但没人续，30s 后全部过期 → 扫表恢复）
+            _recover_leader_heartbeats()
             return
         except Exception as exc:
             app.logger.warning("🔐 MutexProtocol 后端 %s 初始化失败: %s", name, exc)
@@ -82,6 +86,54 @@ def init_app(app, *, backend: str = "auto", redis_client=None, db=None) -> None:
     _initialized = False
     _lock_manager = None
     _backend = ""
+
+
+def _recover_leader_heartbeats() -> None:
+    """进程启动后扫 DB 锁表：owner 是本进程任一台设备 → 恢复心跳。
+
+    这是进程重启后的关键自愈机制：daemon 心跳线程会随进程死亡一起终止，
+    但 DB 里的锁还在（30s TTL）。如果没消息触发 should_process，锁很快过期，
+    Follower 会抢锁，导致 Leader 丢失、互斥失效。
+    """
+    if not _initialized or _lock_manager is None:
+        return
+
+    # 查出所有锁（锁不多，100 条量级）
+    try:
+        all_locks = getattr(_lock_manager, "_peek_all", None)
+        if all_locks is None:
+            # 没有 peek_all（Redis 后端没实现），跳过恢复
+            log.info("🔐 无 peek_all 能力，跳过启动时 Leader 恢复")
+            return
+        locks = all_locks()
+    except Exception:
+        log.exception("🔐 启动时扫锁恢复失败")
+        return
+
+    if not locks:
+        log.info("🔐 mutex_lock 表空，无需恢复")
+        return
+
+    recovered = 0
+    for row in locks:
+        group_wxid = row.get("group_wxid", "")
+        owner = row.get("owner", "")
+        term = int(row.get("term", 0))
+        lease_until = row.get("lease_until")
+
+        # 过期锁不管（30s TTL 内的才值得恢复）
+        from datetime import datetime
+        if isinstance(lease_until, datetime) and lease_until < datetime.utcnow():
+            continue
+
+        # 用 owner openid 当 device_id 恢复心跳
+        # 同一进程可能管多台设备（多 openid），都尝试恢复
+        monitor = _get_or_create_monitor(owner)
+        if not monitor.is_leader(group_wxid):
+            monitor.promote(group_wxid, term or 1)
+            recovered += 1
+
+    log.info("🔐 启动时恢复 Leader 心跳 %d / %d 条锁", recovered, len(locks))
 
 
 def get_backend() -> str:
@@ -136,12 +188,21 @@ def should_process(conversation_id: int, openid: str) -> bool:
         if monitor.is_leader(group_wxid) and monitor.heartbeat_ok(group_wxid):
             return True
 
-        # --- 查 Redis 锁 ---
+        # --- 查 Redis/DB 锁 ---
         lock = _lock_manager.peek(group_wxid)
 
         if lock is not None:
             if lock.get("owner") == openid:
                 # 锁还是自己的 —— 兜底放行
+                # 关键：进程重启后 daemon 心跳线程全死，DB 锁还在 → 放行但心跳停了。
+                # 这里必须确保心跳线程在跑，否则 30s 后锁过期就丢失 Leader。
+                if not monitor.is_leader(group_wxid):
+                    # 心跳没在跑 → 用 DB 里的 term 恢复
+                    try:
+                        locked_term = int(lock.get("term", 0))
+                    except Exception:
+                        locked_term = 0
+                    monitor.promote(group_wxid, locked_term or 1)
                 return True
 
             # 别人有锁，对比任期号

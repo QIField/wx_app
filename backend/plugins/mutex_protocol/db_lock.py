@@ -172,6 +172,28 @@ class DBLockManager:
             "ts": int(time.time()),
         }
 
+    def _peek_all(self) -> list[dict]:
+        """读所有锁（启动时恢复心跳用）。"""
+        self._ensure_table()
+        eng = self._get_engine()
+        try:
+            with eng.connect() as conn:
+                rows = conn.execute(text(
+                    "SELECT group_wxid, owner, term, lease_until FROM mutex_lock"
+                )).fetchall()
+            return [
+                {
+                    "group_wxid": r[0],
+                    "owner": r[1],
+                    "term": int(r[2]),
+                    "lease_until": r[3],
+                }
+                for r in rows
+            ]
+        except Exception:
+            log.exception("peek_all DB 异常")
+            return []
+
     # ---------- 内部 ----------
 
     def _peek_row(self, group_wxid: str) -> Optional[dict]:
