@@ -289,12 +289,14 @@ def test_debounce_resets_on_new_message(app, monkeypatch):
     make_remark("group", "group3", enabled=True)
 
     auto_quote.on_new_message(conv.id)
-    t1 = auto_quote._timers[conv.id]
+    # 群聊 now uses conv.wxid as timer key, not conv.id
+    timer_key = conv.wxid
+    t1 = auto_quote._timers[timer_key]
     assert t1.started and t1.delay == auto_quote.ANALYZE_DELAY
 
     auto_quote.on_new_message(conv.id)  # 3s 内又来一条 → 重置（旧计时取消）
     assert t1.cancelled
-    t2 = auto_quote._timers[conv.id]
+    t2 = auto_quote._timers[timer_key]
     assert t2 is not t1
 
     # 资格不过：不起计时
@@ -303,8 +305,8 @@ def test_debounce_resets_on_new_message(app, monkeypatch):
     auto_quote.on_new_message(conv.id)
     assert FakeTimer.started_count == 0
 
-    auto_quote.cancel_timer(conv.id)
-    assert conv.id not in auto_quote._timers
+    auto_quote.cancel_timer(timer_key)
+    assert timer_key not in auto_quote._timers
 
 
 # ---------- 分析编排（mock 服务方） ----------
@@ -517,11 +519,12 @@ def test_time_gate_blocks_old_message_from_triggering_timer(app, monkeypatch):
 
     # 闸门前的补拉消息 → 不起计时器
     auto_quote.on_new_message(conv.id, message_time=datetime(2026, 11, 20, 8, 0, 0))
-    assert conv.id not in auto_quote._timers  # 无计时器
+    timer_key = conv.wxid
+    assert timer_key not in auto_quote._timers  # 无计时器
 
-    # 闸门后的新消息 → 正常起计时
+    # 闸门后的新消息 → 正常起计时（群聊用 wxid 当 key）
     auto_quote.on_new_message(conv.id, message_time=datetime(2026, 11, 21, 11, 0, 0))
-    assert conv.id in auto_quote._timers
+    assert timer_key in auto_quote._timers
 
 
 def test_no_gate_when_ai_enabled_at_is_none(app, monkeypatch):

@@ -147,14 +147,16 @@ def test_contract_c_truth_table(app, monkeypatch, enabled, ai, mode, expect):
 
     # 入口闸门：资格不过（含 AI 关）不起计时，流程根本不开始
     auto_quote.on_new_message(conv.id)
+    # 群聊 now uses conv.wxid as timer key
+    timer_key = conv.wxid
     if expect == "none":
-        assert conv.id not in auto_quote._timers
+        assert timer_key not in auto_quote._timers
         assert QuoteInquiry.query.count() == 0
         assert calls["image"] == [] and calls["text"] == []
         return
 
-    assert conv.id in auto_quote._timers  # 过闸起计时
-    auto_quote.cancel_timer(conv.id)      # FakeTimer 不真实等待，手动到点走全链
+    assert timer_key in auto_quote._timers  # 过闸起计时
+    auto_quote.cancel_timer(timer_key)      # FakeTimer 不真实等待，手动到点走全链
     auto_quote.analyze_conversation(conv.id)
 
     row = QuoteInquiry.query.one()

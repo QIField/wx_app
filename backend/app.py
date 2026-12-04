@@ -322,6 +322,16 @@ def init_scheduler(app: Flask):
         max_instances=1,
         next_run_time=datetime.now() + timedelta(seconds=30),
     )
+    # 统一调度中心：定时补漏（每 5 分钟扫一次落后的群，只补当前时间往前 60min 的漏报）
+    from backend.services.auto_quote import sweep_missed_quotes, SWEEP_INTERVAL_MINUTES
+    sched.add_job(
+        scheduled("quote_sweep", lambda: sweep_missed_quotes(app)),
+        "interval",
+        minutes=SWEEP_INTERVAL_MINUTES,
+        id="quote_group_sweep",
+        max_instances=1,
+        next_run_time=datetime.now() + timedelta(seconds=15),
+    )
     profile_jobs.ensure_worker(app)  # 资料同步唯一 worker，先于定时任务启动
     sched.start()
     return sched

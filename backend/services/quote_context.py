@@ -14,6 +14,8 @@
 - 图片/语音/文件/视频：无公网直链路由，V1 不传媒体条目，只带
   `【系统备注】：上一条是【发送者】发的图片` 样式的说明条目
 """
+from backend.extensions import db
+from backend.models.conversation import Conversation
 from backend.models.message import Message
 
 WINDOW_SIZE = 10
@@ -48,6 +50,49 @@ def fetch_recent_messages(conversation_id, limit=WINDOW_SIZE, min_time=None):
         q = q.filter(Message.create_time >= min_time)
     rows = q.order_by(Message.id.desc()).limit(limit).all()
     return list(reversed(rows))
+
+
+def fetch_recent_messages_by_group(group_wxid, limit=50, min_time=None):
+    """跨 conv 拉一个群的消息（统一调度中心用）。
+
+    一个群可能对应多个 conv（多设备各收一份，同一条群消息在两个 conv 里
+    各存一份，new_msg_id 相同）。按 new_msg_id 去重，每个原始消息只取一条。
+    没有 new_msg_id 的消息（系统消息等）退化为按 message.id 去重。
+
+    message.id 是数据库自增、全局单调递增，跨设备可比。
+    返回正序（旧→新），和 fetch_recent_messages 保持一致。
+    """
+    from sqlalchemy import func
+
+    # 先取符合条件的所有 message.id（按 new_msg_id 去重）
+    subq = (
+        db.session.query(
+            func.coalesce(Message.new_msg_id, func.cast(Message.id, db.String)).label("dedup_key"),
+            func.min(Message.id).label("min_id"),
+        )
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .filter(
+            Conversation.wxid == group_wxid,
+            Conversation.deleted_at.is_(None),
+            Message.deleted_at.is_(None),
+        )
+    )
+    if min_time is not None:
+        subq = subq.filter(Message.create_time >= min_time)
+    subq = (
+        subq.group_by("dedup_key")
+        .order_by(func.min(Message.id).desc())
+        .limit(limit)
+        .subquery()
+    )
+
+    rows = (
+        db.session.query(Message)
+        .join(subq, Message.id == subq.c.min_id)
+        .order_by(Message.id.asc())
+        .all()
+    )
+    return list(rows)
 
 
 def split_by_progress(messages, last_analyzed_msg_id):

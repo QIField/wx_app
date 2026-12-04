@@ -79,6 +79,9 @@ def upgrade_existing_schema():
     # 2026-12-03 联系人级自动报价模式：每个群/好友独立配置 preview/auto，
     # NULL 表示跟随设备级 quote_config.quote_mode；存量行自动为 NULL（即不变）
     _try_alter("ALTER TABLE contact_remark_config ADD COLUMN quote_mode VARCHAR(10) NULL")
+    # 2026-12-04 统一调度中心：quote_group_state 新表（create_all 会在新库自动建，
+    # 存量库手动 CREATE TABLE；互斥插件已在 db_lock 里建 mutex_lock，不重复）
+    _try_create_quote_group_state()
 
 
 def _backfill_remark_config():
@@ -336,14 +339,19 @@ def _rebuild_remark_unique_for_device():
     if "openid" not in [c["name"] for c in insp.get_columns("contact_remark_config")]:
         return  # openid 列还没加，等下一轮
 
-    # 幂等：如果新约束已存在（按 name 检查），跳过
+    # 幂等：旧的 scope+target 唯一索引先不管新约束存不存在，直接 drop
+    # （它挡住了多 openid 同群的场景，必须清掉）
+    old_idx_name = "uk_remark_scope_target"
     existing_names = {idx["name"] for idx in insp.get_indexes("contact_remark_config")}
+    if old_idx_name in existing_names:
+        _try_alter(f"ALTER TABLE contact_remark_config DROP INDEX {old_idx_name}")
+
     new_constraint_name = "uk_remark_scope_wxid_openid_deleted"
     if new_constraint_name in existing_names:
         return
 
     if db.engine.dialect.name != "sqlite":
-        # MySQL：直接 ADD CONSTRAINT（注意跳过 openid=NULL 时的重复，MySQL 允许 NULL 多行）
+        # MySQL：直接 ADD CONSTRAINT（旧索引已删）
         try:
             db.session.execute(text(
                 "ALTER TABLE contact_remark_config "
@@ -442,3 +450,35 @@ def _backfill_device_wxids():
 
     if filled:
         log.info("backfill_device_wxids: filled %d devices", filled)
+
+
+def _try_create_quote_group_state():
+    """统一调度中心核心表：每群一行，存全局进度条。
+
+    create_all 会把 ORM 定义同步到 metadata，但存量库 create_all 不建新表（只对缺失的表
+    执行 CREATE），所以这里再手动补一条 DDL，幂等（表已存在就跳过）。
+    """
+    from sqlalchemy import inspect, text
+
+    insp = inspect(db.engine)
+    if "quote_group_state" in insp.get_table_names():
+        return  # 已存在
+    sql = text(
+        "CREATE TABLE quote_group_state ("
+        "  group_wxid VARCHAR(128) PRIMARY KEY,"
+        "  owner_device VARCHAR(64) NOT NULL,"
+        "  last_analyzed_msg_id BIGINT NOT NULL DEFAULT 0,"
+        "  last_analyzed_at DATETIME NULL,"
+        "  last_message_at DATETIME NULL,"
+        "  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+        "  INDEX idx_qgs_owner (owner_device),"
+        "  INDEX idx_qgs_last_msg (last_message_at)"
+        ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+    )
+    try:
+        db.session.execute(sql)
+        db.session.commit()
+        log.info("quote_group_state 表已创建")
+    except Exception:
+        db.session.rollback()
+        log.exception("quote_group_state 建表失败")
