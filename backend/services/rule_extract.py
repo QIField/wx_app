@@ -105,6 +105,9 @@ def should_trigger(messages: list[Message]) -> bool:
     for m in messages:
         if m.direction != Message.DIR_IN:
             continue
+        # 已有报价（含"￥"）→ 不是询价信息，整条跳过
+        if "￥" in (m.content or ""):
+            continue
         if m.msg_type == Message.MSG_IMAGE:
             return True
         if m.msg_type != Message.MSG_TEXT:
@@ -160,10 +163,16 @@ _CAR_RELATED_WORDS = (
 def _looks_like_inquiry(text: str) -> bool:
     """启发式：文本长得像汽车配件询价。
 
+    过滤规则（任一命中则不是询价）：
+      - 文本含 "￥" —— 已有报价/价目表，不是询价
+
     条件（AND）：含询价场景词 + 含汽车相关词。
     注意：汽车相关词匹配做大小写不敏感（VIN、X3、A4 等常大写出现）。
     """
     text_lower = (text or "").lower()
+    # 已有报价（含"￥"）→ 不是询价，直接过滤
+    if "￥" in (text or ""):
+        return False
     has_scene = any(w in text_lower for w in _INQUIRY_SCENE_WORDS)
     if not has_scene:
         return False
