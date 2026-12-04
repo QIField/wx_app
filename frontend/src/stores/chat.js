@@ -464,15 +464,12 @@ export const useChatStore = defineStore('chat', {
       }, resync)
     },
 
-    /** 其他绑定账号来消息：对应卡片未读 +1（不弹框；红点由 unreadOf 统一派生）。 */
+    /** 其他绑定账号来消息：对应卡片未读 +1（不弹框、不响铃；红点由 unreadOf 统一派生）。 */
     onCrossMessage(d) {
       const dev = this.myDevice(d.openid)
       if (!dev) return
       if (d.direction === 1) {
         dev.unread = (dev.unread || 0) + 1
-        // 跨账号来消息响铃（多账号监控核心场景）；会话列表只含当前账号，
-        // 对方会话的免打扰状态本地不可得，按响处理（已知限制）
-        notifyIncoming({ muted: false })
       }
     },
 
