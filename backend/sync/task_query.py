@@ -41,9 +41,21 @@ def query_record_once(module, get_action, task_uuid, openid=""):
     2026-10-30 实测：任务记录在下发后立即出现，processing_result 要晚几秒
     才填充（群资料/好友资料同款竞态）；记录存在但结果还没生成视为未完成，
     返回 None 交由上层重试（query_record）或下轮收割（两段流水线）。
+
+    2026-12-04 兼容：部分接口中间方直接把业务结果对象放在 data 里
+    （{ret, msg, data}），不再包任务记录数组。检测到这种形态时，
+    直接构造一条伪任务记录（加 uuid + processing_result），
+    下游 unwrap_result 无需改动。
     """
     body = client.call(module, get_action, {}, uuid=task_uuid, openid=openid)
-    rows = body.get("data") if isinstance(body, dict) else None
+    raw = body.get("data") if isinstance(body, dict) else None
+
+    # 新格式：data 是业务结果对象（含 ret）→ 包成伪任务记录
+    if isinstance(raw, dict) and "ret" in raw:
+        return {"uuid": task_uuid, "processing_result": raw}
+
+    # 旧格式：data 是任务记录数组
+    rows = raw
     if isinstance(rows, dict):
         rows = rows.get("list") or []
     if not isinstance(rows, list):
