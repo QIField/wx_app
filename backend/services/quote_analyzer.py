@@ -36,6 +36,63 @@ def _progress_and_commit(conv_or_state, max_new_id):
         db.session.rollback()
 
 
+def _analyze_phase(new_msgs, messages, focus_ids, conv_or_state, log_tag, **commit_info):
+    """共享分析主流程（should_trigger → rule_extract → AI 兜底 → dispatch → 发价）。
+
+    两个入口（analyze_conversation / analyze_group）原来各自内联了一整段相同的
+    "触发→提取→AI兜底→dispatch→算价→发价"流程，代码重复。这里提取为公共函数。
+    本次重构不改任何业务逻辑，行为与原内联代码完全等价。
+    """
+    if not should_trigger(new_msgs):
+        _progress_and_commit(conv_or_state, max(m.id for m in new_msgs))
+        return
+
+    # Step 1：普通识别
+    scenes = rule_extract(messages, focus_msg_ids=focus_ids)
+
+    # 空壳检测 + AI 兜底
+    if _all_scenes_shell(scenes) and _has_part_text_in_window(messages, focus_ids):
+        log.info("普通识别产出空壳 scene，强制走 AI 兜底 %s", log_tag)
+        scenes = []
+
+    # Step 2：普通识别没覆盖 → AI 兜底
+    if not scenes:
+        chat_content = build_chat_content(
+            messages, focus_msg_ids=focus_ids, include_hint=True,
+        )
+        if not build_empty_check(chat_content):
+            _progress_and_commit(conv_or_state, max(m.id for m in new_msgs))
+            return
+        data = qq_client.extract_parts(chat_content)
+        scenes = parse_scenarios(data)
+
+    if not scenes:
+        _progress_and_commit(conv_or_state, max(m.id for m in new_msgs))
+        return
+
+    dispatch_fn = commit_info["dispatch_fn"]
+    try:
+        rows = dispatch_fn(scenes)
+    except Exception as e:
+        log.exception("dispatch 异常 %s: %s", log_tag, e)
+        _progress_and_commit(conv_or_state, max(m.id for m in new_msgs))
+        return
+
+    _progress_and_commit(conv_or_state, max(m.id for m in new_msgs))
+
+    pending = [r for r in rows if r.status == QuoteInquiry.ST_PENDING]
+    if pending:
+        from backend.services.quote_pricing import price_inquiries
+        price_inquiries(pending)
+        from backend.services.quote_sender import auto_send_pending
+        auto_send_pending([r for r in pending if r.status == QuoteInquiry.ST_PENDING])
+
+    log.info(
+        "自动报价分析 %s 场景=%d 状态=%s", log_tag, len(scenes),
+        [QuoteInquiry.STATUS_LABELS.get(r.status) for r in rows],
+    )
+
+
 def analyze_conversation(conversation_id):
     """拉窗口 → 增量切分 → 普通识别 → AI 兜底 → 分流落表。调用方需持有 app_context。
 
@@ -69,59 +126,15 @@ def analyze_conversation(conversation_id):
             _progress_and_commit(conv, max_id)
         return
 
-    # 触发条件只看 new_msgs
-    if not should_trigger(new_msgs):
-        _progress_and_commit(conv, max(m.id for m in new_msgs))
-        return
-
     focus_ids = _filter_focus_by_time(new_msgs)
 
-    # Step 1：普通识别
-    scenes = rule_extract(messages, focus_msg_ids=focus_ids)
-
-    # 层 1 修复（2026-11-20）：空壳 scene 检测 → 强制 AI 兜底
-    if _all_scenes_shell(scenes) and _has_part_text_in_window(messages, focus_ids):
-        log.info(
-            "普通识别产出空壳 scene（part_name 全 None），强制走 AI 兜底 conv=%s",
-            conversation_id,
-        )
-        scenes = []
-
-    # Step 2：普通识别没覆盖 → AI 兜底
-    if not scenes:
-        chat_content = build_chat_content(
-            messages, focus_msg_ids=focus_ids, include_hint=True,
-        )
-        if not build_empty_check(chat_content):
-            _progress_and_commit(conv, max(m.id for m in new_msgs))
-            return
-        data = qq_client.extract_parts(chat_content)
-        scenes = parse_scenarios(data)
-
-    if not scenes:
-        _progress_and_commit(conv, max(m.id for m in new_msgs))
-        return
-
-    rows = []
-    try:
-        rows = dispatch(conversation_id, scenes, cfg["parts_blacklist"])
-    except Exception as e:
-        log.exception("dispatch 异常 conv=%s: %s", conversation_id, e)
-        _progress_and_commit(conv, max(m.id for m in new_msgs))
-        return
-
-    _progress_and_commit(conv, max(m.id for m in new_msgs))
-
-    pending = [r for r in rows if r.status == QuoteInquiry.ST_PENDING]
-    if pending:
-        from backend.services.quote_pricing import price_inquiries
-        price_inquiries(pending)
-        from backend.services.quote_sender import auto_send_pending
-        auto_send_pending([r for r in pending if r.status == QuoteInquiry.ST_PENDING])
-
-    log.info(
-        "自动报价分析 conv=%s 场景=%d 状态=%s", conversation_id, len(scenes),
-        [QuoteInquiry.STATUS_LABELS.get(r.status) for r in rows],
+    _analyze_phase(
+        new_msgs=new_msgs,
+        messages=messages,
+        focus_ids=focus_ids,
+        conv_or_state=conv,
+        log_tag=f"conv={conversation_id}",
+        dispatch_fn=lambda scenes: dispatch(conversation_id, scenes, cfg["parts_blacklist"]),
     )
 
 
