@@ -104,6 +104,7 @@ def _fill_sender_name(scene, conversation_id):
 
     优先级：
       1. scene 自己给了有效 sender_name（AI 提取成功 / 普通识别）→ 直接用
+         但要先用 looks_like_wxid 过滤 wxid 原文，避免 AI 把 wxid 当昵称返回
       2. scene 带 _msg_id → 查 Message 精确回填（跳过 wxid 原文）
          若 Message.name==wxid → 用 sender_wxid 查 GroupMember/Contact 反查
       3. 该会话最新 IN 消息 → 扫最近 20 条，先找有真实 name 的；
@@ -112,11 +113,11 @@ def _fill_sender_name(scene, conversation_id):
 
     wxid 判断与反查逻辑统一走 name_resolver 公共模块。
     """
-    from backend.services.name_resolver import is_name_wxid_masked, wxid_to_display_name
+    from backend.services.name_resolver import looks_like_wxid, is_name_wxid_masked, wxid_to_display_name
     from backend.models.message import Message
 
     direct = _name_of(scene)
-    if direct:
+    if direct and not looks_like_wxid(direct):
         return direct
 
     # 优先用 scene 关联的那条消息——精度最高

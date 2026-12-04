@@ -65,6 +65,23 @@ def split_by_progress(messages, last_analyzed_msg_id):
     return context, new
 
 
+def _resolve_sender_name(m, conversation_id):
+    """单条消息 → 展示昵称（wxid 原文 → GroupMember/Contact 反查）。
+
+    和 quote_dispatch._fill_sender_name 口径一致：
+      sender_name == sender_wxid → 反查；否则直接用 sender_name。
+      兜底走 sender_wxid，保证 AI 总有署名可用。
+    """
+    if m.direction == Message.DIR_OUT:
+        return "我回复"
+    from backend.services.name_resolver import is_name_wxid_masked, wxid_to_display_name
+    if m.sender_name and not is_name_wxid_masked(m.sender_name, m.sender_wxid):
+        return m.sender_name
+    # sender_name 是 wxid 原文 → 反查
+    dn = wxid_to_display_name(m.sender_wxid, conversation_id) if m.sender_wxid else None
+    return dn or m.sender_name or m.sender_wxid or "未知"
+
+
 def build_chat_content(messages, focus_msg_ids=None, include_hint=True):
     """消息行 → chat_content 数组（服务方 input_text/input_image 结构）。
 
@@ -77,12 +94,11 @@ def build_chat_content(messages, focus_msg_ids=None, include_hint=True):
         out.append({"type": "input_text", "text": _AI_HINT})
 
     focus = focus_msg_ids or set()
+    conv_id = messages[0].conversation_id if messages else None
     for m in messages:
         if m.direction == Message.DIR_OUT and m.status == Message.ST_FAILED:
             continue  # 没发出去的消息不进上下文，AI 看见会困惑
-        name = "我回复" if m.direction == Message.DIR_OUT else (
-            m.sender_name or m.sender_wxid or "未知"
-        )
+        name = _resolve_sender_name(m, conv_id)
         when = m.create_time.strftime("%Y-%m-%d %H:%M:%S")
         # 打标签
         tag = ""
