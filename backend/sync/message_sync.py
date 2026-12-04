@@ -453,24 +453,31 @@ def _direction_and_sender(item, raw, openid=""):
         or from_wxid == to_wxid
     )
 
-    # 扩展：同 org 下同事发的也视为"自己人"（OUT 方向），避免被当客户消息
-    if not is_self and openid and from_wxid:
-        try:
-            from backend.services.devices import get_org_staff_wxids
-
-            staff_set = get_org_staff_wxids(openid)
-            if from_wxid in staff_set:
-                is_self = True
-        except Exception:
-            pass  # 异常兜底：宁可方向误判（入口有互斥协议再拦）
-
     peer_wxid = to_wxid if is_self else from_wxid
     sender_wxid = from_wxid
+
+    # 群消息从 content 提取真正的发言人 wxid（中间方 from_wxid 给的是群 wxid，
+    # 不是发言人）—— 必须先做这步，后面"同 org 同事判定"才能拿到正确的 wxid
     if not is_self and "@chatroom" in peer_wxid and ":\n" in content:
         head, _, rest = content.partition(":\n")
         if head and "\n" not in head:
             sender_wxid = head
             content = rest
+
+    # 扩展：同 org 下同事发的也视为"自己人"（OUT 方向），避免被当客户消息
+    # 关键：判定用 sender_wxid（已提取好发言人），不能用 from_wxid（群消息里是群 wxid）
+    if not is_self and openid and sender_wxid:
+        try:
+            from backend.services.devices import get_org_staff_wxids
+
+            staff_set = get_org_staff_wxids(openid)
+            if sender_wxid in staff_set:
+                is_self = True
+                # 同事发的 → peer_wxid 也需要反转（自己人发的，peer 就是自己）
+                peer_wxid = to_wxid
+        except Exception:
+            pass  # 异常兜底：宁可方向误判（入口有互斥协议再拦）
+
     direction = Message.DIR_OUT if is_self else Message.DIR_IN
     return peer_wxid, content, sender_wxid, direction
 
