@@ -23,6 +23,27 @@ from backend.services.text_utils import normalize_spaced_digits
 
 log = logging.getLogger(__name__)
 
+# ==================== 工具：已报价检测 ====================
+
+# 报价价格标记：同时匹配半角 ¥（U+00A5）和全角 ￥（U+FFE5）—— 上游 API 和人工报价都用半角
+_QUOTE_PRICE_RE = re.compile(r'[¥￥]\s*\d')
+
+
+def _looks_like_quote_reply(text: str) -> bool:
+    """判断一条 IN 方向消息是否已经是报价话术（不是询价）。
+
+    典型特征：
+      - 含半角 ¥ 或全角 ￥ + 数字价格（核心判据）
+      - 含 ①/②/③ 等有序列表（巴博瑞报价卡的格式）
+    只要命中价格标记就认定是报价，不当询价处理。
+    """
+    if not text:
+        return False
+    if _QUOTE_PRICE_RE.search(text):
+        return True
+    return False
+
+
 # ==================== 正则 ====================
 
 # VIN：17 位，排除 O/I/Q（工业标准）
@@ -91,7 +112,23 @@ def _is_meaningless(text: str) -> bool:
 # ==================== 触发条件 ====================
 
 
-def should_trigger(messages: list[Message]) -> bool:
+def _is_self_sender(msg: Message, self_wxids: set[str] | None) -> bool:
+    """这条 IN 方向消息的 sender_wxid 是不是巴博瑞自己的设备？
+
+    微信多设备同步时，巴博瑞用设备 A 发的 OUT 消息会在设备 B 被当作 IN 收回来，
+    sender_wxid 就是巴博瑞自己的账号。系统必须跳过这种"自己发的 IN 消息"，
+    否则就会"自己识别自己"死循环。
+
+    self_wxids=None → 未知，保守地不认作 self。
+    """
+    if msg.direction != Message.DIR_IN:
+        return False
+    if not self_wxids:
+        return False
+    return bool(msg.sender_wxid and msg.sender_wxid in self_wxids)
+
+
+def should_trigger(messages: list[Message], self_wxids: set[str] | None = None) -> bool:
     """是否需要进入识别流程。
 
     触发（任一满足）：
@@ -101,12 +138,16 @@ def should_trigger(messages: list[Message]) -> bool:
       - 兜底：文本长得像询价（含品牌词 + 价格/配件询问词）
             ↑ 防止后缀表漏词导致 should_trigger 过不了，连 AI 的门都没摸到
     不触发：纯表情、纯标点、纯无意义文字、极短闲聊
+           巴博瑞自己发的（多设备回灌 IN）→ 跳过不当询价
     """
     for m in messages:
         if m.direction != Message.DIR_IN:
             continue
-        # 已有报价（含"￥"）→ 不是询价信息，整条跳过
-        if "￥" in (m.content or ""):
+        # 巴博瑞自己发的 IN 消息（多设备回灌）→ 跳过
+        if _is_self_sender(m, self_wxids):
+            continue
+        # 已有报价（含 ¥/￥ 价格标记）→ 不是询价，整条跳过（防"自己识别自己"）
+        if _looks_like_quote_reply(m.content or ""):
             continue
         if m.msg_type == Message.MSG_IMAGE:
             return True
@@ -164,14 +205,14 @@ def _looks_like_inquiry(text: str) -> bool:
     """启发式：文本长得像汽车配件询价。
 
     过滤规则（任一命中则不是询价）：
-      - 文本含 "￥" —— 已有报价/价目表，不是询价
+      - 文本含 ¥/￥ —— 已有报价/价目表，不是询价
 
     条件（AND）：含询价场景词 + 含汽车相关词。
     注意：汽车相关词匹配做大小写不敏感（VIN、X3、A4 等常大写出现）。
     """
     text_lower = (text or "").lower()
-    # 已有报价（含"￥"）→ 不是询价，直接过滤
-    if "￥" in (text or ""):
+    # 已有报价（含 ¥/￥）→ 不是询价，直接过滤
+    if _looks_like_quote_reply(text or ""):
         return False
     has_scene = any(w in text_lower for w in _INQUIRY_SCENE_WORDS)
     if not has_scene:
@@ -389,7 +430,11 @@ def _cross_link_scenes(raw_scenes: list[dict]) -> list[dict]:
 # ==================== 主入口 ====================
 
 
-def rule_extract(messages: list[Message], focus_msg_ids: set[int] | None = None) -> list[dict]:
+def rule_extract(
+    messages: list[Message],
+    focus_msg_ids: set[int] | None = None,
+    self_wxids: set[str] | None = None,
+) -> list[dict]:
     """普通识别主入口：消息列表 → 标准场景列表。
 
     focus_msg_ids 增量分析时传入：
@@ -397,15 +442,21 @@ def rule_extract(messages: list[Message], focus_msg_ids: set[int] | None = None)
     - 配件名和号码只从 focus 消息（新询价）里提取，历史里的一律忽略
     - focus_msg_ids=None 表示全部消息都是新的（首次分析 / 旧调用兼容）
 
+    self_wxids: 巴博瑞自己所有设备的 wxid 集合。IN 消息 sender_wxid 命中这里
+    → 跳过（微信多设备同步会把自己发的 OUT 当 IN 回灌到另一台设备）。
+
     返回空列表表示普通识别完全没提取到东西，调用方应走 AI 兜底。
     """
     focus = focus_msg_ids  # None → 全算 focus
     raw_scenes: list[dict] = []
 
     # 全窗口扫描 VIN（用于跨消息关联，不受 focus 限制）
-    # 每条记录 {vin, sender_name, msg_id} — sender 匹配 + 时序约束才能安全补全
+    # 但自己发的 IN 消息里的 VIN 绝不能用——那是巴博瑞之前发价时引用的 VIN，
+    # 如果拿来补客户场景就会张冠李戴。
     all_vins: list[dict] = []
     for m in messages:
+        if _is_self_sender(m, self_wxids):
+            continue
         v = _extract_vin_only_from_message(m)
         if not v:
             continue
@@ -419,6 +470,14 @@ def rule_extract(messages: list[Message], focus_msg_ids: set[int] | None = None)
 
     for i, msg in enumerate(messages):
         if msg.direction != Message.DIR_IN:
+            continue
+
+        # 防"自己识别自己"第一层：巴博瑞自己发的 IN 消息（多设备回灌）→ 跳过
+        if _is_self_sender(msg, self_wxids):
+            continue
+
+        # 防"自己识别自己"第二层：这条 IN 消息本身就是报价话术 → 跳过
+        if _looks_like_quote_reply(msg.content or ""):
             continue
 
         # 如果指定了 focus 且这条不在 focus 里 → 跳过配件/号码提取

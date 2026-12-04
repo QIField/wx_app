@@ -21,7 +21,9 @@ from backend.services.quote_dispatch import dispatch, parse_scenarios
 from backend.services.quote_utils import (
     _all_scenes_shell, _filter_focus_by_time, _has_part_text_in_window,
 )
-from backend.services.rule_extract import rule_extract, should_trigger
+from backend.services.rule_extract import (
+    rule_extract, should_trigger, _looks_like_quote_reply,
+)
 
 log = logging.getLogger(__name__)
 
@@ -36,19 +38,16 @@ def _progress_and_commit(conv_or_state, max_new_id):
         db.session.rollback()
 
 
-def _analyze_phase(new_msgs, messages, focus_ids, conv_or_state, log_tag, **commit_info):
-    """共享分析主流程（should_trigger → rule_extract → AI 兜底 → dispatch → 发价）。
+def _analyze_phase(self_wxids, new_msgs, messages, focus_ids, conv_or_state, log_tag, **commit_info):
+    """共享分析主流程（should_trigger → rule_extract → AI 兜底 → dispatch → 发价）。"""
+    from backend.models.message import Message
 
-    两个入口（analyze_conversation / analyze_group）原来各自内联了一整段相同的
-    "触发→提取→AI兜底→dispatch→算价→发价"流程，代码重复。这里提取为公共函数。
-    本次重构不改任何业务逻辑，行为与原内联代码完全等价。
-    """
-    if not should_trigger(new_msgs):
+    if not should_trigger(new_msgs, self_wxids=self_wxids):
         _progress_and_commit(conv_or_state, max(m.id for m in new_msgs))
         return
 
-    # Step 1：普通识别
-    scenes = rule_extract(messages, focus_msg_ids=focus_ids)
+    # Step 1：普通识别（传 self_wxids 过滤多设备回灌 IN 消息）
+    scenes = rule_extract(messages, focus_msg_ids=focus_ids, self_wxids=self_wxids)
 
     # 空壳检测 + AI 兜底
     if _all_scenes_shell(scenes) and _has_part_text_in_window(messages, focus_ids):
@@ -57,6 +56,21 @@ def _analyze_phase(new_msgs, messages, focus_ids, conv_or_state, log_tag, **comm
 
     # Step 2：普通识别没覆盖 → AI 兜底
     if not scenes:
+        # 防"自己识别自己"：focus 里 IN 消息全是 self 的 → 跳过 AI
+        focus_ins = [
+            m for m in messages
+            if m.direction == Message.DIR_IN
+            and (focus_ids is None or m.id in focus_ids)
+        ]
+        if focus_ins and all(
+            (m.sender_wxid and m.sender_wxid in (self_wxids or set()))
+            or _looks_like_quote_reply(m.content or "")
+            for m in focus_ins
+        ):
+            log.info("focus 全是 self 发的 IN 或报价话术，跳过 AI %s", log_tag)
+            _progress_and_commit(conv_or_state, max(m.id for m in new_msgs))
+            return
+
         chat_content = build_chat_content(
             messages, focus_msg_ids=focus_ids, include_hint=True,
         )
@@ -126,9 +140,14 @@ def analyze_conversation(conversation_id):
             _progress_and_commit(conv, max_id)
         return
 
+    # 取 self_wxids（巴博瑞所有设备的 wxid 集合，过滤多设备回灌 IN）
+    from backend.services.devices import get_org_staff_wxids
+    self_wxids = get_org_staff_wxids(conv.openid)
+
     focus_ids = _filter_focus_by_time(new_msgs)
 
     _analyze_phase(
+        self_wxids=self_wxids,
         new_msgs=new_msgs,
         messages=messages,
         focus_ids=focus_ids,
@@ -192,8 +211,12 @@ def analyze_group(group_wxid, source="hook", caller_openid=None):
                  group_wxid[:25], state.last_analyzed_msg_id)
         return
 
-    # 触发条件
-    if not should_trigger(messages):
+    # 取 self_wxids（巴博瑞所有设备的 wxid 集合，过滤多设备回灌 IN）
+    from backend.services.devices import get_org_staff_wxids
+    self_wxids = get_org_staff_wxids(owner_conv.openid)
+
+    # 触发条件（传 self_wxids 过滤多设备回灌 IN）
+    if not should_trigger(messages, self_wxids=self_wxids):
         state.last_analyzed_msg_id = max(m.id for m in messages)
         state.last_analyzed_at = datetime.utcnow()
         db.session.commit()
@@ -201,8 +224,8 @@ def analyze_group(group_wxid, source="hook", caller_openid=None):
 
     focus_ids = _filter_focus_by_time(messages)
 
-    # Step 1：普通识别
-    scenes = rule_extract(messages, focus_msg_ids=focus_ids)
+    # Step 1：普通识别（传 self_wxids 过滤多设备回灌 IN）
+    scenes = rule_extract(messages, focus_msg_ids=focus_ids, self_wxids=self_wxids)
 
     # 空壳检测 + AI 兜底（复用 analyze_conversation 的逻辑）
     if _all_scenes_shell(scenes) and _has_part_text_in_window(messages, focus_ids):
@@ -210,6 +233,24 @@ def analyze_group(group_wxid, source="hook", caller_openid=None):
         scenes = []
 
     if not scenes:
+        # 防"自己识别自己"：focus 里 IN 消息全是 self 发的 → 跳过 AI
+        focus_ins = [
+            m for m in messages
+            if m.direction == Message.DIR_IN
+            and (focus_ids is None or m.id in focus_ids)
+        ]
+        self_w = self_wxids or set()
+        if focus_ins and all(
+            (m.sender_wxid and m.sender_wxid in self_w)
+            or _looks_like_quote_reply(m.content or "")
+            for m in focus_ins
+        ):
+            log.info("analyze_group focus 全是 self 发的 IN 或报价话术，跳过 AI group=%s", group_wxid[:25])
+            state.last_analyzed_msg_id = max(m.id for m in messages)
+            state.last_analyzed_at = datetime.utcnow()
+            db.session.commit()
+            return
+
         chat_content = build_chat_content(
             messages, focus_msg_ids=focus_ids, include_hint=True,
         )
