@@ -12,6 +12,7 @@ from datetime import datetime
 from backend import qq_client
 from backend.api.quote_config import merged_config
 from backend.models.conversation import Conversation
+from backend.models.message import Message
 from backend.models.quote_inquiry import QuoteInquiry
 from backend.services.quote_context import (
     build_chat_content, build_empty_check, fetch_recent_messages,
