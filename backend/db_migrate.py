@@ -82,6 +82,9 @@ def upgrade_existing_schema():
     # 2026-12-04 统一调度中心：quote_group_state 新表（create_all 会在新库自动建，
     # 存量库手动 CREATE TABLE；互斥插件已在 db_lock 里建 mutex_lock，不重复）
     _try_create_quote_group_state()
+    # 2026-12-05 已读消息定位：Conversation 记录最后一次已读时间，
+    # 前端用它算出"第一条未读消息"的位置并自动滚动
+    _try_alter("ALTER TABLE conversation ADD COLUMN last_read_at DATETIME NULL")
 
 
 def _backfill_remark_config():
