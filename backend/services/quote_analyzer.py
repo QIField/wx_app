@@ -29,10 +29,47 @@ from backend.services.rule_extract import (
 log = logging.getLogger(__name__)
 
 
+# ---------- 兜底资格检查 ----------
+
+def _check_auto_quote_enabled(wxid, scope, openid=None):
+    """检查指定联系人/群的 auto_quote_enabled 开关。
+
+    查 ContactRemarkConfig：scope_type + target_wxid + openid 精确命中；
+    openid 为空或没匹配 → 兼容迁移过渡（openid 为 NULL 的旧行）。
+    完全无记录或开关值为 False → 返回 False。
+    """
+    from backend.models.contact_remark_config import ContactRemarkConfig
+    q = ContactRemarkConfig.query.filter_by(
+        scope_type=scope, target_wxid=wxid, deleted_at=None,
+    )
+    row = None
+    if openid:
+        row = q.filter(ContactRemarkConfig.openid == openid).first()
+    if row is None:
+        row = q.filter(ContactRemarkConfig.openid.is_(None)).first()
+    return bool(row.auto_quote_enabled) if row else False
+
+
+def _is_group_auto_quote_on(group_wxid, owner_device_openid=None):
+    """群级 auto_quote_enabled：scope=group + target_wxid。"""
+    return _check_auto_quote_enabled(group_wxid, "group", owner_device_openid)
+
+
+def _is_user_auto_quote_on(user_wxid, openid=None):
+    """单聊联系人 auto_quote_enabled：scope=user + target_wxid。"""
+    return _check_auto_quote_enabled(user_wxid, "user", openid)
+
+
 def _progress_and_commit(conv_or_state, max_new_id):
-    """统一推进进度条并 commit（单聊是 conv.last_analyzed_msg_id，群聊是 state.last_analyzed_msg_id）。"""
+    """统一推进进度条并 commit（单聊 conv / 群聊 state 通用）。
+
+    - last_analyzed_msg_id：所有进度条对象都有
+    - last_analyzed_at：QuoteGroupState 才有，Conversation 没有 → hasattr 兜底
+    """
     from backend.extensions import db
     conv_or_state.last_analyzed_msg_id = max_new_id
+    if hasattr(conv_or_state, "last_analyzed_at"):
+        conv_or_state.last_analyzed_at = datetime.utcnow()
     try:
         db.session.commit()
     except Exception:
@@ -41,7 +78,6 @@ def _progress_and_commit(conv_or_state, max_new_id):
 
 def _analyze_phase(self_wxids, new_msgs, messages, focus_ids, conv_or_state, log_tag, **commit_info):
     """共享分析主流程（should_trigger → rule_extract → AI 兜底 → dispatch → 发价）。"""
-    from backend.models.message import Message
 
     if not should_trigger(new_msgs, self_wxids=self_wxids):
         _progress_and_commit(conv_or_state, max(m.id for m in new_msgs))
@@ -123,7 +159,20 @@ def analyze_conversation(conversation_id):
     conv = Conversation.query.filter_by(id=conversation_id, deleted_at=None).first()
     if conv is None:
         return
+
+    # === 兜底资格检查（2026-12-05） ===
+    # sweep_missed_quotes 直接调 analyze_group 会绕过 is_eligible，
+    # 因此分析器内部必须自给自足检查两层开关。
+    scope = "group" if conv.chat_type == Conversation.CHAT_GROUP else "user"
+    if not _check_auto_quote_enabled(conv.wxid, scope, conv.openid):
+        log.info("analyze_conversation 跳过：联系人级自动报价未开启 conv=%s", conversation_id)
+        return
+
     cfg = merged_config(conv.openid)
+    if not cfg["ai_enabled"]:
+        log.info("analyze_conversation 跳过：设备级 AI 未开启 conv=%s", conversation_id)
+        return
+    # === 兜底资格检查 end ===
 
     # 时间闸门：只拉 AI 开启时间之后的消息（闸门之前的历史消息不再参与分析）
     gate_dt = cfg.get("ai_enabled_at_dt")
@@ -202,6 +251,18 @@ def analyze_group(group_wxid, source="hook", caller_openid=None):
         return
 
     cfg = merged_config(owner_conv.openid)
+
+    # === 兜底资格检查（2026-12-05） ===
+    # sweep_missed_quotes 直接调此函数会绕过 is_eligible，
+    # 因此分析器内部必须自给自足检查两层开关。
+    if not _check_auto_quote_enabled(group_wxid, "group", owner_conv.openid):
+        log.info("analyze_group 跳过：群级自动报价未开启 group=%s", group_wxid[:25])
+        return
+    if not cfg["ai_enabled"]:
+        log.info("analyze_group 跳过：设备级 AI 未开启 group=%s", group_wxid[:25])
+        return
+    # === 兜底资格检查 end ===
+
     gate_dt = cfg.get("ai_enabled_at_dt")
 
     # 跨 conv 拉消息（只拉进度条之后的新消息）
@@ -216,85 +277,14 @@ def analyze_group(group_wxid, source="hook", caller_openid=None):
     from backend.services.devices import get_org_staff_wxids
     self_wxids = get_org_staff_wxids(owner_conv.openid)
 
-    # 触发条件（传 self_wxids 过滤多设备回灌 IN）
-    if not should_trigger(messages, self_wxids=self_wxids):
-        state.last_analyzed_msg_id = max(m.id for m in messages)
-        state.last_analyzed_at = datetime.utcnow()
-        db.session.commit()
-        return
-
     focus_ids = _filter_focus_by_time(messages)
 
-    # Step 1：普通识别（传 self_wxids 过滤多设备回灌 IN）
-    scenes = rule_extract(messages, focus_msg_ids=focus_ids, self_wxids=self_wxids)
-
-    # 空壳检测 + AI 兜底（复用 analyze_conversation 的逻辑）
-    if _all_scenes_shell(scenes) and _has_part_text_in_window(messages, focus_ids):
-        log.info("analyze_group 普通识别空壳，强制 AI 兜底 group=%s", group_wxid[:25])
-        scenes = []
-
-    if not scenes:
-        # 防"自己识别自己"：focus 里 IN 消息全是 self 发的 → 跳过 AI
-        focus_ins = [
-            m for m in messages
-            if m.direction == Message.DIR_IN
-            and (focus_ids is None or m.id in focus_ids)
-        ]
-        self_w = self_wxids or set()
-        if focus_ins and all(
-            (m.sender_wxid and m.sender_wxid in self_w)
-            or _looks_like_quote_reply(m.content or "")
-            for m in focus_ins
-        ):
-            log.info("analyze_group focus 全是 self 发的 IN 或报价话术，跳过 AI group=%s", group_wxid[:25])
-            state.last_analyzed_msg_id = max(m.id for m in messages)
-            state.last_analyzed_at = datetime.utcnow()
-            db.session.commit()
-            return
-
-        chat_content = build_chat_content(
-            messages, focus_msg_ids=focus_ids, include_hint=True,
-        )
-        if not build_empty_check(chat_content):
-            state.last_analyzed_msg_id = max(m.id for m in messages)
-            state.last_analyzed_at = datetime.utcnow()
-            db.session.commit()
-            return
-        data = qq_client.extract_parts(chat_content)
-        scenes = parse_scenarios(data)
-
-    if not scenes:
-        state.last_analyzed_msg_id = max(m.id for m in messages)
-        state.last_analyzed_at = datetime.utcnow()
-        db.session.commit()
-        return
-
-    # dispatch（conv_id 用 owner_conv.id，quote_inquiry 仍然绑定到某个 conv）
-    try:
-        rows = dispatch(owner_conv.id, scenes, cfg["parts_blacklist"])
-    except Exception as e:
-        log.exception("dispatch 异常 group=%s: %s", group_wxid[:25], e)
-        state.last_analyzed_msg_id = max(m.id for m in messages)
-        db.session.commit()
-        return
-
-    # 更新全局进度条
-    state.last_analyzed_msg_id = max(m.id for m in messages)
-    state.last_analyzed_at = datetime.utcnow()
-    db.session.commit()
-
-    # 后续：算价 + 自动发送（同单聊逻辑）
-    pending = [r for r in rows if r.status == QuoteInquiry.ST_PENDING]
-    if pending:
-        from backend.services.quote_pricing import price_inquiries
-        price_inquiries(pending)
-        from backend.services.quote_sender import auto_send_pending
-        auto_send_pending([r for r in pending if r.status == QuoteInquiry.ST_PENDING])
-
-    log.info(
-        "群级自动报价 group=%s 场景=%d 状态=%s progress=%d→%d",
-        group_wxid[:25], len(scenes),
-        [QuoteInquiry.STATUS_LABELS.get(r.status) for r in rows],
-        state.last_analyzed_msg_id - (max(m.id for m in messages)),
-        state.last_analyzed_msg_id,
+    _analyze_phase(
+        self_wxids=self_wxids,
+        new_msgs=messages,
+        messages=messages,
+        focus_ids=focus_ids,
+        conv_or_state=state,
+        log_tag=f"group={group_wxid[:25]}",
+        dispatch_fn=lambda scenes: dispatch(owner_conv.id, scenes, cfg["parts_blacklist"]),
     )
