@@ -25,6 +25,7 @@ const chat = useChatStore()
 const scroller = ref(null)
 const composerRef = ref(null)
 const rootRef = ref(null) // 根元素：用于监听 v-show 可见性变化
+const entryUnreadCount = ref(0) // 本地副本：从 chat store 同步，按钮点击后清 0 隐藏
 
 /* 右侧「客户资料」侧栏：点头像 / 顶部备注名展开，统一备注配置入口 */
 const { side, peerLabel, openPeerSide, onRowProfile, onSideSaved } = usePeerSidePanel()
@@ -217,7 +218,9 @@ function centerOn(el) {
   const targetRect = el.getBoundingClientRect()
   const wrapRect = wrap.getBoundingClientRect()
   const offsetInWrap = targetRect.top - wrapRect.top + wrap.scrollTop
-  wrap.scrollTop = offsetInWrap - wrap.clientHeight / 2 + targetRect.height / 2
+  const rawTop = offsetInWrap - wrap.clientHeight / 2 + targetRect.height / 2
+  const maxTop = Math.max(0, wrap.scrollHeight - wrap.clientHeight)
+  wrap.scrollTop = Math.min(Math.max(0, rawTop), maxTop)
 }
 
 /* 媒体加载完成由 MessageRow emit mediaload 通知，贴底锚定见 maybeStickBottom */
@@ -250,19 +253,13 @@ watch(
     if (locating.value) return
     if (!scrollWrap()) return
     if (switched || appended) {
-      // 贴底判定：切会话与自己发消息（文本/图片/文件等所有发送路径统一 direction=2）
-      // 都强制贴底并标记 nearBottom（后续媒体加载撑高继续锚定）；
-      // 对方来消息维持"贴底才跟随"，翻历史时不打扰
-      const force = switched || (appended && msgs[msgs.length - 1]?.direction === 2)
+      const force = switched || (appended && (chat._perfT0 != null || msgs[msgs.length - 1]?.direction === 2))
       if (force) nearBottom = true
       await nextTick()
       force ? stickBottom() : maybeStickBottom()
     } else if (prepended) {
       compensatePrepend()
     } else if (nearBottom) {
-      // 兜底：缓存命中 + API 返回首尾 id 相同时（selectConversation 两步赋值），
-      // 三个分支全落空，但此时 nearBottom=true 说明用户并未主动离开底部，
-      // 补一次强制贴底，修正第一步贴在骨架屏/缓存快照上的不稳定 scrollHeight。
       await nextTick()
       stickBottom()
     }
@@ -282,45 +279,72 @@ watch(() => [chat.currentId, chat.activeOpenid], () => {
   clearSelection()
 })
 
-/* 最终位置：贴底 vs 未读定位。
-   entryReadAt 存在 + 能算出 firstUnreadIdx → 居中定位那条；
-   否则 → stickBottom()。两种场景共用，保证 scrollHeight 已正确后再算。 */
+/* 最终贴底：等 scrollHeight 稳定后再执行。进会话一律贴底，
+   未读定位改由"跳到未读"按钮手动触发。 */
 let finalizeSeq = 0
 async function finalizePosition() {
+  const t0 = performance.now()
   const wrap = scrollWrap()
   if (!wrap) return
   if (chat.loadingMessages || !chat.currentId || !chat.currentMessages.length) return
 
   const seq = ++finalizeSeq
   await nextTick()
-  if (seq !== finalizeSeq) return // 期间又被调用，放弃这次
+  if (seq !== finalizeSeq) return
   await new Promise((r) => requestAnimationFrame(r))
 
-  // 等 DOM 稳定后再检查一次 scrollWrap 还在
   const wrapNow = scrollWrap()
   if (!wrapNow) return
-
-  const { entryReadAt, currentMessages: msgs } = chat
-  if (entryReadAt) {
-    const tEntry = new Date(String(entryReadAt).replace(' ', 'T'))
-    const idx = msgs.findIndex((m) => new Date(String(m.create_time).replace(' ', 'T')) > tEntry)
-    if (idx > 0) {
-      const el = document.querySelector(`.msgs [data-mid="${msgs[idx].id}"]`)
-      if (el) { centerOn(el); return }
-    }
-  }
   stickBottom()
+  console.info(`[perf] finalizePosition#${chat.currentId}: ${(performance.now() - t0).toFixed(0)}ms (含 nextTick+rAF+stickBottom)`)
 }
 
-/* 未读定位：只在 loadMessages 真正完成后（messagesLoaded 递增）才触发，
-   确保用真实数据（而非缓存快照）算出第一条未读消息的位置。 */
+/* loadMessages 真正完成后（messagesLoaded 递增）触发 finalizePosition，
+   确保用真实数据（而非缓存快照）贴底；同时同步 entryUnreadCount 快照。 */
 watch(
-  () => [chat.messagesLoaded, chat.entryReadAt, chat.currentId],
-  ([loaded, entryAt, id]) => {
-    if (!loaded || !entryAt || !id) return
+  () => [chat.messagesLoaded, chat.currentId],
+  ([loaded, id]) => {
+    if (!loaded || !id) return
+    // 从 store 同步快照值到本地 ref（store 值是 selectConversation 时冻结的）
+    const snap = chat.entryUnreadCount
+    entryUnreadCount.value = snap > 0 ? snap : 0
     finalizePosition()
   },
 )
+
+/* 点击"跳到未读"：调后端 jump_unread 接口拿目标 + 前后 ctx 条上下文，
+   替换消息列表后居中定位目标，复用 locate 的高亮框；点击后按钮隐藏。
+   locating=true 防止主 watch 的 compensatePrepend 跟 centerOn 打架。 */
+async function onJumpUnread() {
+  const conv = chat.conversations.find((c) => c.id === chat.currentId)
+  const count = conv?.unread_count || entryUnreadCount.value
+  if (count <= 0) { entryUnreadCount.value = 0; return }
+
+  locating.value = true
+  try {
+    const { targetMsgId } = await chat.jumpToUnread(count, 25)
+    await nextTick()
+    await new Promise((r) => requestAnimationFrame(r))
+
+    if (targetMsgId) {
+      const el = document.querySelector(`.msgs [data-mid="${targetMsgId}"]`)
+      if (el) {
+        highlightMsgId.value = targetMsgId
+        await nextTick()
+        centerOn(el)
+        setTimeout(() => { highlightMsgId.value = null }, 3000)
+      } else {
+        console.warn('[UNREAD] DOM找不到 targetMsgId=', targetMsgId)
+      }
+    }
+  } catch (e) {
+    console.warn('[UNREAD] 失败', e)
+    ElMessage.warning('跳转未读失败')
+  } finally {
+    locating.value = false
+    entryUnreadCount.value = 0 // 不管成功失败，按钮点击后都隐藏
+  }
+}
 
 /* ---------- 消息右键菜单 ---------- */
 const menu = ref(null) // { msg, x, y }；null 即收起
@@ -450,6 +474,20 @@ defineExpose({ locateMessage: onHistoryLocate })
           />
         </template>
       </div>
+
+      <!-- 跳到未读：进会话后显示，点击后消失；按 entryUnreadCount 倒数定位 -->
+      <button
+        v-if="entryUnreadCount > 0"
+        class="jump-unread"
+        type="button"
+        @click="onJumpUnread"
+      >
+        <svg class="ju-arrow" viewBox="0 0 24 24" width="14" height="14">
+          <path fill="currentColor" d="M12 7l-8 8h16z"/>
+        </svg>
+        <span>{{ entryUnreadCount }}</span>
+        <span class="ju-label">条新消息</span>
+      </button>
     </el-scrollbar>
 
     <!-- 多选模式底栏：只有「取消/转发」（评审定稿，不放删除）；替代输入框 -->
@@ -540,7 +578,25 @@ defineExpose({ locateMessage: onHistoryLocate })
   color: var(--c-primary);
   background: var(--c-primary-soft);
 }
-.scroll { flex: 1; background: var(--c-bg); }
+.scroll { flex: 1; background: var(--c-bg); position: relative; overflow: hidden; }
+
+/* 跳到未读：右下角悬浮胶囊按钮（微信风格） */
+.jump-unread {
+  position: absolute; right: 14px; bottom: 16px; z-index: 50;
+  display: flex; align-items: center; gap: 6px;
+  padding: 7px 14px; border-radius: 999px;
+  border: none; cursor: pointer;
+  background: var(--c-primary); color: #fff;
+  font-size: 12px; line-height: 1;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+  transition: transform 0.15s ease, opacity 0.15s ease;
+  user-select: none;
+}
+.jump-unread:hover { transform: translateY(-1px); }
+.jump-unread:active { transform: translateY(0); }
+.jump-unread .ju-arrow { display: block; flex-shrink: 0; }
+.jump-unread > span:first-of-type { font-weight: 600; font-size: 13px; }
+.jump-unread .ju-label { opacity: 0.9; }
 /* S1 滚动锚定：上方媒体加载改变高度时，浏览器原生把位移补偿回 scrollTop，
    视野不动（无宽高预占位的历史消息走此兜底；Safari 不支持时退化为现状） */
 .scroll :deep(.el-scrollbar__wrap) { overflow-anchor: auto; }

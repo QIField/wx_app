@@ -4,7 +4,7 @@ import { nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   checkDeviceOnline, connectWs, fetchConversationMembers, fetchConversations, fetchDevices,
-  fetchMessages, locateMessage, markConversationRead, openConversation, sendMediaMessage, sendTextMessage,
+  fetchMessages, jumpUnread, locateMessage, markConversationRead, openConversation, sendMediaMessage, sendTextMessage,
   updateConversation, uploadFile,
 } from '../api'
 import { prewarmThumbs } from '../utils/media'
@@ -135,7 +135,7 @@ export const useChatStore = defineStore('chat', {
     hasMoreBefore: false,  // 还有更早的记录可翻（往上滚到顶触发）
     hasMoreAfter: false,   // 还有更晚的记录可翻（往下滚到底触发；定位场景补齐上下文时用）
     loadingMore: false,
-    entryReadAt: null,   // 本次进会话前的最后已读时间（用于定位未读消息；markCurrentRead 之前存）
+    entryUnreadCount: 0,  // 本次 selectConversation 时 conv.unread_count 的快照；WS 期间冻结不更新，"跳到未读"按钮用它算倒数位置
     messagesLoaded: 0,   // loadMessages 完成计数器（ChatPanel 用它对齐"真实数据已就绪"的时机）
     devices: [],         // 绑定的聊天账号卡片 [{openid, remark, display_name, online, unread}]
     activeOpenid: '',    // 当前查看的聊天账号（缺省=第一个绑定）
@@ -262,24 +262,43 @@ export const useChatStore = defineStore('chat', {
     /** 拉取会话消息并整体替换视图（整表拉取唯一入口）。
      *  每次调用递增 msgListSeq：响应回来若已切走（别的会话/账号）或已有
      *  更新一轮请求，直接丢弃——根治快速切换会话时旧响应串窗的竞态。 */
-    async loadMessages(id) {
+    async loadMessages(id, perfMarks) {
       const seq = ++msgListSeq
       const tApi = performance.now()
       try {
         const data = await fetchMessages(id)
         const apiMs = performance.now() - tApi
         if (seq !== msgListSeq || this.currentId !== id) return
+        const tAssemble = performance.now()
         this.currentMessages = dedupeMessages(data.messages)
         this.hasMoreBefore = !!data.next_before_id
         this.hasMoreAfter = !!data.next_after_id
         convCachePut(this.activeOpenid, id, this.currentMessages, this.hasMoreBefore, this.hasMoreAfter)
         prewarmThumbs(data.messages)
-        this.messagesLoaded++ // ← 告诉 ChatPanel：真实数据已就绪，可算未读位置了
-        if (this._perfT0 != null) {
+        const assembleMs = performance.now() - tAssemble
+
+        // 分层耗时总打印（由 selectConversation 传入 perfMarks）
+        if (perfMarks) {
+          const now = performance.now()
+          const markReadMs = perfMarks.markReadDone != null
+            ? perfMarks.markReadDone - perfMarks.markReadStart : null
+          const snapshotMs = perfMarks.snapshotEnd - perfMarks.t0
+          const totalMs = now - perfMarks.t0
+          console.info(
+            `[perf] 打开会话#${id}: ` +
+            `markRead=${markReadMs != null ? markReadMs.toFixed(0) + 'ms' : '并行中'} ` +
+            `snapshot=${snapshotMs.toFixed(0)}ms ` +
+            `接口=${apiMs.toFixed(0)}ms ` +
+            `组装=${assembleMs.toFixed(0)}ms ` +
+            `合计=${totalMs.toFixed(0)}ms ` +
+            `消息数=${data.messages.length}`
+          )
+          this._perfT0 = null
+        } else if (this._perfT0 != null) {
+          // 兼容无 perfMarks 的调用路径（如 ensureOpened 直接走 loadMessages）
           const total = performance.now() - this._perfT0
           this._perfT0 = null
-          await nextTick()
-          console.info(`[perf] 打开会话#${id}: 接口=${apiMs.toFixed(0)}ms 合计=${total.toFixed(0)}ms 消息数=${data.messages.length}`)
+          console.info(`[perf] loadMessages#${id}: 接口=${apiMs.toFixed(0)}ms 合计=${total.toFixed(0)}ms`)
         }
       } catch (e) {
         if (seq === msgListSeq && this.currentId === id) {
@@ -287,19 +306,28 @@ export const useChatStore = defineStore('chat', {
         }
         console.warn('[chat] loadMessages 失败', id, e)
       } finally {
-        if (seq === msgListSeq) this.loadingMessages = false
+        if (seq === msgListSeq) {
+          this.loadingMessages = false
+          this.messagesLoaded++ // ← 必须在 loadingMessages=false 之后递增，否则 ChatPanel 的 finalizePosition 会被守卫挡住
+        }
       }
     },
 
     async selectConversation(id) {
-      this._perfT0 = performance.now() // [perf] 点击会话瞬间
+      const _pm = { t0: performance.now() } // 分层耗时锚点
+      this._perfT0 = _pm.t0
       const conv = this.conversations.find((c) => c.id === id)
-      // 先记下旧 last_read_at——markCurrentRead 里会调后端 PATCH 把它刷成 now()，
-      // 所以必须在 markRead 之前存下来，ChatPanel 算未读位置时用这个值
-      this.entryReadAt = conv?.last_read_at || null
+      // 在 markCurrentRead 清红点之前，先冻结 unread_count 快照——WS 期间不会更新，
+      // ChatPanel 的"跳到未读"按钮用它算倒数定位；按钮值显示的就是这个快照
+      this.entryUnreadCount = conv?.unread_count || 0
       this.currentId = id
-      // 点列表选择会话也标记已读：红点立即消失并落库（点击会话窗口内容同样清零）
-      this.markCurrentRead()
+
+      // markCurrentRead 并行发起（不阻塞主路径），完成时单独记录耗时
+      _pm.markReadStart = performance.now()
+      this.markCurrentRead().then(() => {
+        _pm.markReadDone = performance.now()
+        console.info(`[perf] markCurrentRead#${id}: ${(_pm.markReadDone - _pm.markReadStart).toFixed(0)}ms`)
+      }).catch(() => { _pm.markReadDone = performance.now() })
 
       // A方案：点过的会话先渲染快照（点击即显示、无骨架屏），随后后台静默刷新纠正
       const cached = convCacheGet(this.activeOpenid, id)
@@ -307,15 +335,23 @@ export const useChatStore = defineStore('chat', {
       this.hasMoreBefore = cached ? cached.hasMoreBefore : false
       this.hasMoreAfter = cached ? cached.hasMoreAfter : false
       this.loadingMessages = !cached
-      await this.loadMessages(id)
+      _pm.snapshotEnd = performance.now()
+
+      await this.loadMessages(id, _pm)
     },
 
     /** 用户点击了会话窗口范围内的内容：当前会话才算已读（本地清零并落库）。 */
-    markCurrentRead() {
+    async markCurrentRead() {
       const conv = this.currentConv
       if (!conv || !conv.unread_count) return
       conv.unread_count = 0
-      markConversationRead(conv.id).catch(() => {})
+      try {
+        const res = await markConversationRead(conv.id)
+        // 同步后端返回的 last_read_at 到 store，保持前后端数据一致
+        if (res?.last_read_at) conv.last_read_at = res.last_read_at
+      } catch (e) {
+        console.warn('[chat] markCurrentRead PATCH 失败', e)
+      }
     },
 
     /** 开窗即读（未读定位等场景复用）：已在窗口内只清红点，避免重拉消息闪烁；
@@ -397,6 +433,28 @@ export const useChatStore = defineStore('chat', {
         `[chat] locateMessage#${conversationId} 接口=${apiMs.toFixed(0)}ms n=${data.messages.length} targetIndex=${data.target_index}`
       )
       return { targetIndex: data.target_index, messages: this.currentMessages }
+    },
+
+    /** 跳到未读：按 unread_count 倒数算目标消息 id，后端一次 SQL 拿目标 + 前后 ctx 条上下文。
+     *  和 locate 同一套替换+硬跳流水线，解决 unread_count > 50 时前端纯滚动找不到目标的问题。
+     *  返回 { messages, targetIndex, targetMsgId }；调用方（ChatPanel.onJumpUnread）负责硬跳 + 高亮。 */
+    async jumpToUnread(count, ctx = 25) {
+      if (!this.currentId) throw new Error('当前没有打开的会话')
+      const convId = this.currentId
+      const seq = ++msgListSeq
+      const tApi = performance.now()
+      const data = await jumpUnread(convId, count, ctx)
+      if (seq !== msgListSeq) throw new Error('跳转请求已过期')
+      if (this.currentId !== convId) throw new Error('跳转期间会话已切换')
+      const apiMs = performance.now() - tApi
+      this.currentMessages = dedupeMessages(data.messages)
+      this.hasMoreBefore = !!data.next_before_id
+      this.hasMoreAfter = !!data.next_after_id
+      const targetMsg = this.currentMessages[data.target_index]
+      console.info(
+        `[chat] jumpToUnread#${convId} count=${count} 接口=${apiMs.toFixed(0)}ms n=${data.messages.length} targetIndex=${data.target_index}`
+      )
+      return { targetIndex: data.target_index, targetMsgId: targetMsg?.id }
     },
 
     /** 发送成功后的公共收尾：乐观上屏（等待期间切走会话不追加）+ 会话摘要更新置顶。 */
