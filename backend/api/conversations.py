@@ -243,12 +243,16 @@ def _fetch_conversation_page(conversation_id, openids, page_size, before_id=None
       - 两者都不传：拿最新的一页
     两者同时传时 after_id 优先（冲突场景取更晚）。
 
-    返回 (conv, rows)；rows 按时间正序（list_messages 里会反转）；
+    返回 (conv, rows, timing)；rows 按时间正序（list_messages 里会反转）；
     conv 为 None 表示归属未命中（跨账号/已删除/无消息兜底交给调用方）。
+    timing 是 dict，含 anchor_ms（游标定位）、query_ms（主查询）、total_ms。
     """
+    _s0 = time.perf_counter()
     conv, rows = None, []
+    timing = {"anchor_ms": 0.0, "query_ms": 0.0}
     if not openids:
-        return conv, rows
+        timing["total_ms"] = (time.perf_counter() - _s0) * 1000
+        return conv, rows, timing
     mq = (
         select(Conversation, Message)
         .join(Message, Message.conversation_id == Conversation.id)
@@ -261,43 +265,53 @@ def _fetch_conversation_page(conversation_id, openids, page_size, before_id=None
     )
     if after_id:
         # after_id 方向：拿比锚点更晚的一页（升序 limit）
+        _ta0 = time.perf_counter()
         anchor = db.session.query(Message.create_time, Message.id).filter(
             Message.id == after_id,
             Message.conversation_id == conversation_id,
             Message.deleted_at.is_(None),
         ).first()
+        timing["anchor_ms"] = (time.perf_counter() - _ta0) * 1000
         if anchor is not None:
             anchor_time, anchor_id = anchor
             mq = mq.where(
                 (Message.create_time > anchor_time)
                 | ((Message.create_time == anchor_time) & (Message.id > anchor_id))
             )
+        _tq0 = time.perf_counter()
         pairs = db.session.execute(
             mq.order_by(Message.create_time.asc(), Message.id.asc()).limit(page_size)
         ).all()
+        timing["query_ms"] = (time.perf_counter() - _tq0) * 1000
         if pairs:
             conv, rows = pairs[0][0], [p[1] for p in pairs]
-        return conv, rows
+        timing["total_ms"] = (time.perf_counter() - _s0) * 1000
+        return conv, rows, timing
 
     if before_id:
         # before_id 方向：拿比锚点更早的一页（降序 limit 后调用方会 reverse）
+        _ta0 = time.perf_counter()
         anchor = db.session.query(Message.create_time, Message.id).filter(
             Message.id == before_id,
             Message.conversation_id == conversation_id,
             Message.deleted_at.is_(None),
         ).first()
+        timing["anchor_ms"] = (time.perf_counter() - _ta0) * 1000
         if anchor is not None:
             anchor_time, anchor_id = anchor
             mq = mq.where(
                 (Message.create_time < anchor_time)
                 | ((Message.create_time == anchor_time) & (Message.id < anchor_id))
             )
+    _tq0 = time.perf_counter()
     pairs = db.session.execute(
         mq.order_by(Message.create_time.desc(), Message.id.desc()).limit(page_size)
     ).all()
+    timing["query_ms"] = (time.perf_counter() - _tq0) * 1000
     if pairs:
         conv, rows = pairs[0][0], [p[1] for p in pairs]
-    return conv, rows
+    timing["total_ms"] = (time.perf_counter() - _s0) * 1000
+    return conv, rows, timing
 
 
 @bp.get("/api/conversations/<int:conversation_id>/messages")
@@ -325,10 +339,10 @@ def list_messages(conversation_id):
     before_id = request.args.get("before_id", type=int)
     after_id = request.args.get("after_id", type=int)
 
-    conv, rows = _fetch_conversation_page(
+    conv, rows, db_timing = _fetch_conversation_page(
         conversation_id, _my_openids(), page_size, before_id, after_id
     )
-    _t1 = time.perf_counter()
+    _t_db = time.perf_counter()
 
     fallback_ms = 0.0
     if conv is None:
@@ -341,11 +355,15 @@ def list_messages(conversation_id):
 
     # before_id / 无游标 → rows 是降序取的，翻正序；
     # after_id → 升序取的，已经是正序，不再翻转
+    _r0 = time.perf_counter()
     if not after_id:
         rows.reverse()
+    reverse_ms = (time.perf_counter() - _r0) * 1000
 
     # 群消息发言人资料：存库是 wxid 原文，展示时实时关联群成员名册（单聊返回空映射）
+    _sm0 = time.perf_counter()
     sender_map = group_member.sender_map_for(conv, [m.sender_wxid for m in rows])
+    sender_map_ms = (time.perf_counter() - _sm0) * 1000
 
     # 双向游标：独立算
     # next_before_id = 本页最老那条的 id（有更早的可往前翻），空 list 时 None
@@ -353,6 +371,7 @@ def list_messages(conversation_id):
     #   - 无游标（首次打开）: 已经是最新一页 → next_after_id=null
     #   - before_id 翻页:     本页最新那条的 id（会话里可能还有更晚的没加载）
     #   - after_id 翻页:      继续往后翻的游标（本页最新那条）
+    _c0 = time.perf_counter()
     if not rows:
         next_before_id = None
         next_after_id = None
@@ -364,22 +383,32 @@ def list_messages(conversation_id):
         else:
             # 翻页场景 → 本页最后一条 id 作为继续往后翻的游标
             next_after_id = rows[-1].id if len(rows) == page_size else None
+    cursor_ms = (time.perf_counter() - _c0) * 1000
 
-    data = {
-        "conversation": _conv_json(conv),
-        "messages": [_msg_json(m, sender_map) for m in rows],
-        "next_before_id": next_before_id,
-        "next_after_id": next_after_id,
-    }
-    _t2 = time.perf_counter()
+    _cj0 = time.perf_counter()
+    conv_json = _conv_json(conv)
+    conv_json_ms = (time.perf_counter() - _cj0) * 1000
+
+    _mj0 = time.perf_counter()
+    msg_json_list = [_msg_json(m, sender_map) for m in rows]
+    msg_json_ms = (time.perf_counter() - _mj0) * 1000
+
     quotes = sum(1 for m in rows if (m.payload or {}).get("quote"))
+    _t2 = time.perf_counter()
     current_app.logger.info(
-        "[perf] messages#%s merged=%.0fms fallback=%.0fms assemble=%.0fms n=%d quotes=%d before=%s after=%s",
+        "[perf] messages#%s db_total=%.0fms anchor=%.0fms query=%.0fms fallback=%.0fms reverse=%.0fms sender_map=%.0fms cursor=%.0fms conv_json=%.0fms msg_json=%.0fms total=%.0fms n=%d quotes=%d before=%s after=%s",
         conversation_id,
-        (_t1 - _t0) * 1000, fallback_ms, (_t2 - _t1) * 1000,
+        (_t_db - _t0) * 1000, db_timing["anchor_ms"], db_timing["query_ms"],
+        fallback_ms, reverse_ms, sender_map_ms, cursor_ms,
+        conv_json_ms, msg_json_ms, (_t2 - _t0) * 1000,
         len(rows), quotes, next_before_id, next_after_id,
     )
-    return jsonify(code=0, msg="success", data=data)
+    return jsonify(code=0, msg="success", data={
+        "conversation": conv_json,
+        "messages": msg_json_list,
+        "next_before_id": next_before_id,
+        "next_after_id": next_after_id,
+    })
 
 
 @bp.get("/api/conversations/<int:conversation_id>/locate/<int:message_id>")
@@ -498,7 +527,6 @@ def jump_unread(conversation_id):
         count  必填，倒数第 N 条（= conv.unread_count 的实时值）
         ctx    可选，前后各取多少条上下文，默认 25（总共 50 条，和 list_messages page_size 对齐）
     """
-    _t0 = time.perf_counter()
     count = request.args.get("count", type=int)
     if not count or count <= 0:
         return jsonify(code=400, msg="count 必须是正整数"), 400
@@ -523,7 +551,6 @@ def jump_unread(conversation_id):
     if target_row is None:
         # count 比会话全部消息数还大——退化成贴底（前端 fallback stickBottom）
         return jsonify(code=404, msg="未读数量超过消息总数"), 404
-    _t1 = time.perf_counter()
 
     # 复用 locate_message 的"按 id 取前后 ctx 条"逻辑
     anchor_time, anchor_id = target_row.create_time, target_row.id
@@ -550,7 +577,6 @@ def jump_unread(conversation_id):
         .limit(ctx)
         .all()
     )
-    _t2 = time.perf_counter()
 
     sender_map = group_member.sender_map_for(
         conv, [m.sender_wxid for m in before_rows + [target_row] + after_rows if m]
@@ -565,14 +591,6 @@ def jump_unread(conversation_id):
 
     next_before_id = messages[0]["id"] if len(before_rows) == ctx and messages else None
     next_after_id = messages[-1]["id"] if len(after_rows) == ctx and messages else None
-    _t3 = time.perf_counter()
-
-    current_app.logger.info(
-        "[perf] jump_unread#%s target=%.0fms window=%.0fms assemble=%.0fms n=%d count=%d",
-        conversation_id,
-        (_t1 - _t0) * 1000, (_t2 - _t1) * 1000, (_t3 - _t2) * 1000,
-        len(messages), count,
-    )
 
     return jsonify(code=0, msg="success", data={
         "conversation": _conv_json(conv),
