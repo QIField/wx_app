@@ -61,6 +61,26 @@ def _is_user_auto_quote_on(user_wxid, openid=None):
     return _check_auto_quote_enabled(user_wxid, "user", openid)
 
 
+def _ensure_eligible(scope, wxid, openid, cfg):
+    """兜底资格检查（供 analyze_conversation / analyze_group 共用）。
+
+    sweep_missed_quotes 直接调 analyze_group 会绕过入口层 is_eligible，
+    因此分析器内部必须自给自足检查两层开关：
+      a. 联系人/群级 auto_quote_enabled（通讯录开关）
+      b. 设备级 ai_enabled
+
+    Returns:
+        (True, "")   →  通过
+        (False, reason)  →  跳过，reason 用于日志
+    """
+    scope_label = "群级" if scope == "group" else "联系人级"
+    if not _check_auto_quote_enabled(wxid, scope, openid):
+        return False, f"{scope_label}自动报价未开启"
+    if not cfg["ai_enabled"]:
+        return False, "设备级 AI 未开启"
+    return True, ""
+
+
 def _progress_and_commit(conv_or_state, max_new_id):
     """统一推进进度条并 commit（单聊 conv / 群聊 state 通用）。
 
@@ -165,19 +185,12 @@ def analyze_conversation(conversation_id):
     if conv is None:
         return
 
-    # === 兜底资格检查（2026-12-05） ===
-    # sweep_missed_quotes 直接调 analyze_group 会绕过 is_eligible，
-    # 因此分析器内部必须自给自足检查两层开关。
     scope = "group" if conv.chat_type == Conversation.CHAT_GROUP else "user"
-    if not _check_auto_quote_enabled(conv.wxid, scope, conv.openid):
-        log.info("analyze_conversation 跳过：联系人级自动报价未开启 conv=%s", conversation_id)
-        return
-
     cfg = merged_config(conv.openid)
-    if not cfg["ai_enabled"]:
-        log.info("analyze_conversation 跳过：设备级 AI 未开启 conv=%s", conversation_id)
+    ok, reason = _ensure_eligible(scope, conv.wxid, conv.openid, cfg)
+    if not ok:
+        log.info("analyze_conversation 跳过：%s conv=%s", reason, conversation_id)
         return
-    # === 兜底资格检查 end ===
 
     # 时间闸门：只拉 AI 开启时间之后的消息（闸门之前的历史消息不再参与分析）
     gate_dt = cfg.get("ai_enabled_at_dt")
