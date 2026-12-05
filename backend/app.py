@@ -297,7 +297,7 @@ def init_scheduler(app: Flask):
     )
     # 日志清理：audit_log 180 天，access_log / middle_call_log 90 天（规范见 docs/interface-log.md）
     sched.add_job(
-        lambda: _cleanup_logs(app),
+        scheduled("clean_logs", _cleanup_logs),
         "cron",
         hour=3,
         minute=30,
@@ -325,7 +325,7 @@ def init_scheduler(app: Flask):
     # 统一调度中心：定时补漏（每 5 分钟扫一次落后的群，只补当前时间往前 60min 的漏报）
     from backend.services.auto_quote import sweep_missed_quotes, SWEEP_INTERVAL_MINUTES
     sched.add_job(
-        scheduled("quote_sweep", lambda: sweep_missed_quotes(app)),
+        scheduled("quote_sweep", sweep_missed_quotes),
         "interval",
         minutes=SWEEP_INTERVAL_MINUTES,
         id="quote_group_sweep",
