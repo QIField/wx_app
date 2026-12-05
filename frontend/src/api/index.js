@@ -152,6 +152,10 @@ export const fetchMessages = (convId, cursor, direction = 'before') => {
 export const locateMessage = (convId, msgId, ctx = 30) =>
   http.get(`/conversations/${convId}/locate/${msgId}`, { params: { ctx } })
 
+/** 跳到未读：按 unread_count 倒数算出目标，一次 SQL 拿目标 + 前后 ctx 条上下文。 */
+export const jumpUnread = (convId, count, ctx = 25) =>
+  http.get(`/conversations/${convId}/jump_unread`, { params: { count, ctx } })
+
 /** 群成员名册：@提及选择器数据源（附全拼/首字母，前端本地过滤）。 */
 export const fetchConversationMembers = (convId) =>
   http.get(`/conversations/${convId}/members`)

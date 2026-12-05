@@ -486,6 +486,103 @@ def locate_message(conversation_id, message_id):
     })
 
 
+@bp.get("/api/conversations/<int:conversation_id>/jump_unread")
+@require_role()
+def jump_unread(conversation_id):
+    """跳到未读：按 unread_count 倒数算出目标消息 id，复用 locate 的 ctx 窗口返回。
+
+    前端从 conv.unread_count 拿到 count 传给后端（WS 期间后端权威、前端可能过期）。
+    返回结构和 locate 完全一致，前端可以用同一条替换+硬跳+高亮的流水线。
+
+    Query params:
+        count  必填，倒数第 N 条（= conv.unread_count 的实时值）
+        ctx    可选，前后各取多少条上下文，默认 25（总共 50 条，和 list_messages page_size 对齐）
+    """
+    _t0 = time.perf_counter()
+    count = request.args.get("count", type=int)
+    if not count or count <= 0:
+        return jsonify(code=400, msg="count 必须是正整数"), 400
+    ctx = request.args.get("ctx", 25, type=int)
+    ctx = max(1, min(ctx, MAX_PAGE_SIZE // 2))
+
+    conv = _my_conversation(conversation_id)
+    if conv is None:
+        return jsonify(code=404, msg="会话不存在"), 404
+
+    # 算"倒数第 count 条未读"：只数 DIR_IN（对方发的），和 unread_count 口径对齐
+    target_row = (
+        Message.query.filter(
+            Message.conversation_id == conversation_id,
+            Message.deleted_at.is_(None),
+            Message.direction == Message.DIR_IN,
+        )
+        .order_by(Message.id.desc())
+        .offset(count - 1)
+        .first()
+    )
+    if target_row is None:
+        # count 比会话全部消息数还大——退化成贴底（前端 fallback stickBottom）
+        return jsonify(code=404, msg="未读数量超过消息总数"), 404
+    _t1 = time.perf_counter()
+
+    # 复用 locate_message 的"按 id 取前后 ctx 条"逻辑
+    anchor_time, anchor_id = target_row.create_time, target_row.id
+
+    before_rows = (
+        Message.query.filter(
+            Message.conversation_id == conversation_id,
+            Message.deleted_at.is_(None),
+            (Message.create_time < anchor_time)
+            | ((Message.create_time == anchor_time) & (Message.id < anchor_id)),
+        )
+        .order_by(Message.create_time.desc(), Message.id.desc())
+        .limit(ctx)
+        .all()
+    )
+    after_rows = (
+        Message.query.filter(
+            Message.conversation_id == conversation_id,
+            Message.deleted_at.is_(None),
+            (Message.create_time > anchor_time)
+            | ((Message.create_time == anchor_time) & (Message.id > anchor_id)),
+        )
+        .order_by(Message.create_time.asc(), Message.id.asc())
+        .limit(ctx)
+        .all()
+    )
+    _t2 = time.perf_counter()
+
+    sender_map = group_member.sender_map_for(
+        conv, [m.sender_wxid for m in before_rows + [target_row] + after_rows if m]
+    )
+
+    before_json = [_msg_json(m, sender_map) for m in reversed(before_rows)]
+    target_json = _msg_json(target_row, sender_map)
+    after_json = [_msg_json(m, sender_map) for m in after_rows]
+
+    messages = before_json + [target_json] + after_json
+    target_index = len(before_json)
+
+    next_before_id = messages[0]["id"] if len(before_rows) == ctx and messages else None
+    next_after_id = messages[-1]["id"] if len(after_rows) == ctx and messages else None
+    _t3 = time.perf_counter()
+
+    current_app.logger.info(
+        "[perf] jump_unread#%s target=%.0fms window=%.0fms assemble=%.0fms n=%d count=%d",
+        conversation_id,
+        (_t1 - _t0) * 1000, (_t2 - _t1) * 1000, (_t3 - _t2) * 1000,
+        len(messages), count,
+    )
+
+    return jsonify(code=0, msg="success", data={
+        "conversation": _conv_json(conv),
+        "messages": messages,
+        "target_index": target_index,
+        "next_before_id": next_before_id,
+        "next_after_id": next_after_id,
+    })
+
+
 @bp.get("/api/conversations/<int:conversation_id>/members")
 @require_role()
 def list_members(conversation_id):
