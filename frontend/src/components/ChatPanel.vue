@@ -283,7 +283,6 @@ watch(() => [chat.currentId, chat.activeOpenid], () => {
    未读定位改由"跳到未读"按钮手动触发。 */
 let finalizeSeq = 0
 async function finalizePosition() {
-  const t0 = performance.now()
   const wrap = scrollWrap()
   if (!wrap) return
   if (chat.loadingMessages || !chat.currentId || !chat.currentMessages.length) return
@@ -296,7 +295,6 @@ async function finalizePosition() {
   const wrapNow = scrollWrap()
   if (!wrapNow) return
   stickBottom()
-  console.info(`[perf] finalizePosition#${chat.currentId}: ${(performance.now() - t0).toFixed(0)}ms (含 nextTick+rAF+stickBottom)`)
 }
 
 /* loadMessages 真正完成后（messagesLoaded 递增）触发 finalizePosition，
