@@ -7,6 +7,7 @@
   auto_quote.py     入口层（资格判定、去抖、进程内状态）+ re-export 对外 API
 """
 import logging
+import re
 from datetime import datetime
 
 from backend import qq_client
@@ -27,6 +28,110 @@ from backend.services.rule_extract import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _attach_msg_id_to_scenes(scenes, messages, focus_ids):
+    """给 scenes 补上 _msg_id（AI 兜底返回的没有这个字段）。
+
+    rule_extract 路径在生成 scene 时已经显式 set 了 _msg_id。
+    但 AI 兜底（extract_parts）返回的 scenes 不含 message.id——传给 AI 的
+    chat_content 只带了时间/昵称/标签/内容，没传 id，AI 也回不出来。
+
+    策略（从精确到宽松）：
+      1. scene.inquiry_content 是某条 IN 消息 content 的子串 → 精确命中
+      2. scene 的 OE 号（6+位数字）在某条 IN 消息里也能找到 → OE 匹配
+      3. 以上都找不到 → 关联到 focus IN 中 id 最小的那条（最早的新询价）
+
+    同一条消息被多个 scene 关联是允许的（一条消息可拆成多个 scene）。
+    """
+    if not scenes:
+        return scenes
+
+    # focus 里的 IN 消息（候选池）
+    focus_ins = [
+        m for m in messages
+        if m.direction == Message.DIR_IN
+        and (focus_ids is None or m.id in focus_ids)
+    ]
+    # 没有 focus IN → 退回全窗口 IN 消息
+    candidates = focus_ins or [m for m in messages if m.direction == Message.DIR_IN]
+    if not candidates:
+        return scenes
+
+    def _norm(s):
+        return re.sub(r'\s+', '', (s or ''))
+
+    # 去中文字符（保留英文/数字/符号），用于"加了修饰词但核心不变"的场景匹配
+    _CHINESE_RE = re.compile(r'[\u4e00-\u9fff]')
+
+    def _strip_cn(s):
+        return _CHINESE_RE.sub('', _norm(s or ''))
+
+    for s in scenes:
+        if s.get('_msg_id'):
+            continue  # rule_extract 已经加过了
+
+        ic_norm = _norm(s.get('inquiry_content'))
+        matched = None
+
+        # 1. 子串匹配（双向）
+        if ic_norm:
+            for m in candidates:
+                m_norm = _norm(m.content)
+                if ic_norm and (ic_norm in m_norm or m_norm in ic_norm):
+                    matched = m
+                    break
+
+        # 2. 去中文后子串匹配（scene 带中文修饰词，消息只写核心码）
+        if matched is None and ic_norm:
+            ic_nocn = _strip_cn(s.get('inquiry_content'))
+            if ic_nocn and len(ic_nocn) >= 2:  # 太短的纯符号不匹配
+                for m in candidates:
+                    m_nocn = _strip_cn(m.content)
+                    if m_nocn and (ic_nocn in m_nocn or m_nocn in ic_nocn):
+                        matched = m
+                        break
+
+        # 3. OE 号匹配（scene 的 6+ 位数字在某条消息里也存在）
+        if matched is None and ic_norm:
+            scene_digits = set(re.findall(r'\d{6,}', ic_norm))
+            if scene_digits:
+                for m in candidates:
+                    msg_digits = set(re.findall(r'\d{6,}', _norm(m.content)))
+                    if scene_digits & msg_digits:
+                        matched = m
+                        break
+
+        # 4. 兜底：最早的 focus IN 消息
+        if matched is None:
+            matched = min(candidates, key=lambda m: m.id)
+
+        s['_msg_id'] = matched.id
+
+    return scenes
+
+
+def _filter_ai_quote_reply(scenes):
+    """AI 兜底可能把报价话术当成询价 → 过滤掉（复用 rule_extract 已有的价格标记正则）。
+
+    现有 _looks_like_quote_reply 只在"消息级别"做过滤（整条消息是报价话术才跳过），
+    但 AI 兜底返回的 scene 可能把客户发来的报价转发文本、或者多消息拼接片段里的
+    报价话术当成询价返回——这些 scene 的 inquiry_content 里含 ¥/￥+数字，
+    但原始单条消息本身不是完整报价话术，所以消息级过滤漏过了。
+    这里在 dispatch 前再兜一次 scene 级过滤。
+    """
+    kept, filtered = [], []
+    for s in scenes:
+        if _looks_like_quote_reply(s.get('inquiry_content') or ''):
+            filtered.append(s)
+        else:
+            kept.append(s)
+    if filtered:
+        log.info(
+            "AI 兜底过滤掉 %d 条报价话术场景 inquiry_content=%s",
+            len(filtered), [s.get('inquiry_content', '')[:40] for s in filtered[:3]],
+        )
+    return kept
 
 
 # ---------- 兜底资格检查 ----------
@@ -116,6 +221,10 @@ def _analyze_phase(self_wxids, new_msgs, messages, focus_ids, conv_or_state, log
             return
         data = qq_client.extract_parts(chat_content)
         scenes = parse_scenarios(data)
+
+    # 后处理：补上 _msg_id（AI 兜底没有） + 过滤报价话术
+    scenes = _attach_msg_id_to_scenes(scenes, messages, focus_ids)
+    scenes = _filter_ai_quote_reply(scenes)
 
     if not scenes:
         _progress_and_commit(conv_or_state, max(m.id for m in new_msgs))
