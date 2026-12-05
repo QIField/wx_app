@@ -74,56 +74,50 @@ class DBLockManager:
     # ---------- 公共 API ----------
 
     def try_acquire(self, group_wxid: str, device_id: str, term: int) -> bool:
-        """抢锁：事务内 SELECT + 条件 INSERT/UPDATE，带死锁重试。"""
+        """抢锁：单条 SQL 原子完成——消除 SELECT+INSERT 的竞态窗口。
+
+        MySQL ON DUPLICATE KEY UPDATE 一条 SQL 完成"抢/续/拒"三态判断，
+        并发下只有一台设备能成功 owner=自己。
+        """
         self._ensure_table()
         lease = self._lease()
         now = self._utcnow()
         eng = self._get_engine()
-        max_retries = 3
 
-        for attempt in range(max_retries):
-            try:
-                with eng.begin() as conn:
-                    peek_sql = ("SELECT owner, term, lease_until FROM mutex_lock "
-                                "WHERE group_wxid = :g")
-                    if self._engine_name != "sqlite":
-                        peek_sql += " FOR UPDATE"
-                    row = conn.execute(text(peek_sql), {"g": group_wxid}).fetchone()
+        # owner=自己 OR 锁过期 → 抢/续；否则保持原 owner 不变
+        upsert_sql = text(f"""
+            INSERT INTO mutex_lock
+                (group_wxid, owner, term, lease_until, updated_at)
+            VALUES (:g, :o, :t, :l, CURRENT_TIMESTAMP)
+            ON DUPLICATE KEY UPDATE
+                owner     = IF(lease_until < NOW() OR owner = :o, :o, owner),
+                term      = IF(lease_until < NOW() OR owner = :o, :t, term),
+                lease_until = IF(lease_until < NOW() OR owner = :o, :l, lease_until),
+                updated_at = CURRENT_TIMESTAMP
+        """)
 
-                    if row is not None:
-                        owner, rterm, lease_until = row[0], row[1], row[2]
-                        if owner != device_id and lease_until > now:
-                            return False
-                        if owner == device_id and int(rterm) == int(term):
-                            return self.renew(group_wxid, device_id, term)
+        try:
+            with eng.begin() as conn:
+                conn.execute(upsert_sql, {"g": group_wxid, "o": device_id, "t": int(term), "l": lease})
 
-                        conn.execute(text(
-                            "UPDATE mutex_lock SET owner=:o, term=:t, "
-                            "lease_until=:l, updated_at=CURRENT_TIMESTAMP "
-                            "WHERE group_wxid=:g"
-                        ), {"g": group_wxid, "o": device_id, "t": int(term), "l": lease})
-                    else:
-                        conn.execute(text(
-                            "INSERT INTO mutex_lock "
-                            "(group_wxid, owner, term, lease_until, updated_at) "
-                            "VALUES (:g, :o, :t, :l, CURRENT_TIMESTAMP)"
-                        ), {"g": group_wxid, "o": device_id, "t": int(term), "l": lease})
+                # 验证抢锁结果（读刚写入的行，MySQL 主从延迟极低可忽略）
+                verify = conn.execute(text(
+                    "SELECT owner FROM mutex_lock WHERE group_wxid = :g"
+                ), {"g": group_wxid}).fetchone()
+            owner = verify[0] if verify else None
+            ok = (owner == device_id)
+            if ok:
+                log.info("🔒 DB 抢锁成功 group=%s owner=%s term=%d",
+                         group_wxid[:20], device_id[:12], term)
+            return ok
 
-                log.info("🔒 DB 抢锁成功 group=%s owner=%s term=%d (attempt=%d)",
-                         group_wxid[:20], device_id[:12], term, attempt + 1)
-                return True
-
-            except Exception as exc:
-                msg = str(exc).lower()
-                if ("deadlock" in msg or "lock wait timeout" in msg) and attempt < max_retries - 1:
-                    log.warning("DB 锁冲突，重试 %d/%d group=%s err=%s",
-                                attempt + 1, max_retries, group_wxid[:20], type(exc).__name__)
-                    time.sleep(0.02 * (attempt + 1))
-                    continue
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "deadlock" in msg or "lock wait timeout" in msg:
+                log.warning("DB 锁冲突重试失败 group=%s err=%s", group_wxid[:20], type(exc).__name__)
+            else:
                 log.exception("🔒 DB 抢锁异常 group=%s", group_wxid[:20])
-                return False
-
-        return False
+            return False
 
     def renew(self, group_wxid: str, device_id: str, term: int) -> bool:
         """续租：只有 owner 和 term 都匹配才延长 lease_until。"""
