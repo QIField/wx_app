@@ -106,19 +106,6 @@ def list_conversations():
     data = [_conv_json(c, remarks, contact_ids, skip_contact_fallback=True) for c in rows]
     _t4 = time.perf_counter()
 
-    hit = sum(
-        1 for c in rows
-        if (c.openid, c.wxid,
-            Contact.TYPE_FRIEND if c.chat_type == Conversation.CHAT_SINGLE else Contact.TYPE_GROUP)
-        in contact_ids
-    )
-    current_app.logger.info(
-        "[perf] conversations openid=%s resolve=%.0fms query=%.0fms remarks=%.0fms contacts=%.0fms assemble=%.0fms total=%.0fms n=%d contact_hit=%d",
-        openid[:8] if openid else "",
-        (_t1 - _t0) * 1000, (_t2 - _t1) * 1000, (_t2b - _t2) * 1000,
-        (_t3 - _t2b) * 1000, (_t4 - _t3) * 1000, (_t4 - _t0) * 1000,
-        len(rows), hit,
-    )
     return jsonify(code=0, msg="success", data=data)
 
 
@@ -386,28 +373,47 @@ def list_messages(conversation_id):
     cursor_ms = (time.perf_counter() - _c0) * 1000
 
     _cj0 = time.perf_counter()
-    conv_json = _conv_json(conv)
+    conv_timing = {}
+    conv_json = _conv_json(conv, _timing=conv_timing)
     conv_json_ms = (time.perf_counter() - _cj0) * 1000
+    conv_contact_query_ms = conv_timing.get("contact_query_ms", 0.0)
+    conv_pinyin_ms = conv_timing.get("pinyin_ms", 0.0)
 
-    _mj0 = time.perf_counter()
-    msg_json_list = [_msg_json(m, sender_map) for m in rows]
-    msg_json_ms = (time.perf_counter() - _mj0) * 1000
+    # 调用 _msg_json 时逐累计 sender_view / with_media_id 分段耗时
+    _sm0 = time.perf_counter()
+    msg_json_list, sv_total_ms, wm_total_ms = [], 0.0, 0.0
+    for m in rows:
+        per = {}
+        msg_json_list.append(_msg_json(m, sender_map, _timing=per))
+        sv_total_ms += per.get("sv_ms", 0.0)
+        wm_total_ms += per.get("wm_ms", 0.0)
+    msg_json_ms = (time.perf_counter() - _sm0) * 1000
 
     quotes = sum(1 for m in rows if (m.payload or {}).get("quote"))
     _t2 = time.perf_counter()
-    current_app.logger.info(
-        "[perf] messages#%s db_total=%.0fms anchor=%.0fms query=%.0fms fallback=%.0fms reverse=%.0fms sender_map=%.0fms cursor=%.0fms conv_json=%.0fms msg_json=%.0fms total=%.0fms n=%d quotes=%d before=%s after=%s",
-        conversation_id,
-        (_t_db - _t0) * 1000, db_timing["anchor_ms"], db_timing["query_ms"],
-        fallback_ms, reverse_ms, sender_map_ms, cursor_ms,
-        conv_json_ms, msg_json_ms, (_t2 - _t0) * 1000,
-        len(rows), quotes, next_before_id, next_after_id,
-    )
     return jsonify(code=0, msg="success", data={
         "conversation": conv_json,
         "messages": msg_json_list,
         "next_before_id": next_before_id,
         "next_after_id": next_after_id,
+        "_perf": {
+            "total_ms": round((_t2 - _t0) * 1000, 1),
+            "db_total_ms": round((_t_db - _t0) * 1000, 1),
+            "anchor_ms": round(db_timing["anchor_ms"], 1),
+            "query_ms": round(db_timing["query_ms"], 1),
+            "fallback_ms": round(fallback_ms, 1),
+            "reverse_ms": round(reverse_ms, 1),
+            "sender_map_ms": round(sender_map_ms, 1),
+            "cursor_ms": round(cursor_ms, 1),
+            "conv_json_ms": round(conv_json_ms, 1),
+            "conv_contact_ms": round(conv_contact_query_ms, 1),
+            "conv_pinyin_ms": round(conv_pinyin_ms, 1),
+            "msg_json_ms": round(msg_json_ms, 1),
+            "m_sender_view_ms": round(sv_total_ms, 1),
+            "m_with_media_id_ms": round(wm_total_ms, 1),
+            "n": len(rows),
+            "quotes": quotes,
+        },
     })
 
 
@@ -688,7 +694,7 @@ def _scope_of(conv):
     return SCOPE_GROUP if conv.chat_type == Conversation.CHAT_GROUP else SCOPE_USER
 
 
-def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False):
+def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False, _timing=None):
     """会话出参（脱敏契约）：不含 wxid；名称未解析 → name=None + alias，头像一并匿名。
 
     展示优先级：ContactRemarkConfig.remark_name > 中间方昵称 > 匿名标识。
@@ -697,6 +703,8 @@ def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False):
     contact_ids 可选批量 dict（列表接口传）；skip_contact_fallback=True 时
     批量 miss 直接返回 None，不再单条白查——列表接口里 200+ 次 miss 累计 1.3s 就是被这拖慢的。
     单点接口（open_conversation / list_messages）不传 skip，miss 会单查兜底。
+
+    _timing 可选：外部传空 dict，内部填充各子步骤耗时（contact_query_ms / pinyin_ms）。
     """
     remarks = remarks or {}
     contact_ids = contact_ids or {}
@@ -710,12 +718,22 @@ def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False):
     contact_type = Contact.TYPE_FRIEND if c.chat_type == Conversation.CHAT_SINGLE else Contact.TYPE_GROUP
     key = (c.openid, c.wxid, contact_type)
     contact_id = contact_ids.get(key)
+    _cq0 = time.perf_counter()
     if contact_id is None and not skip_contact_fallback:
         contact = Contact.query.filter_by(
             wxid=c.wxid, openid=c.openid, type=contact_type, deleted_at=None,
         ).first()
         if contact:
             contact_id = contact.id
+    if _timing is not None:
+        _timing["contact_query_ms"] = (time.perf_counter() - _cq0) * 1000
+    # pinyin：三个函数都调 lazy_pinyin 对同一名字做拆解；首次调用 pypinyin 会加载词典文件（冷启动 100~200ms）
+    _py0 = time.perf_counter()
+    py_all = full_pinyin(name)
+    py_toks = pinyin_tokens(name)
+    py_init = pinyin_initials(name)
+    if _timing is not None:
+        _timing["pinyin_ms"] = (time.perf_counter() - _py0) * 1000
     return {
         "id": c.id,
         "chat_type": c.chat_type,
@@ -723,9 +741,9 @@ def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False):
         "name": name,
         "avatar": anonymize.avatar_or_none(name, c.avatar),
         "alias": anonymize.alias_of(c.wxid),
-        "pinyin": full_pinyin(name),
-        "pinyin_toks": pinyin_tokens(name),
-        "initials": pinyin_initials(name),
+        "pinyin": py_all,
+        "pinyin_toks": py_toks,
+        "initials": py_init,
         "unread_count": c.unread_count,
         "pinned": c.pinned,
         "muted": c.muted,
@@ -735,18 +753,33 @@ def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False):
     }
 
 
-def _msg_json(m, sender_map=None):
+def _msg_json(m, sender_map=None, _timing=None):
     """消息出参（脱敏契约）：不含 sender_wxid；发言人展示字段走
-    group_member.sender_view 唯一拼装点（与 WS 广播同口径，防两处漂移）。"""
+    group_member.sender_view 唯一拼装点（与 WS 广播同口径，防两处漂移）。
+
+    _timing 可选：外部传空 dict，内部填充 sv_ms / wm_ms（当前这一条的分段耗时）。
+    """
     info = (sender_map or {}).get(m.sender_wxid or "") or {}
+    _sv0 = time.perf_counter()
+    sender_parts = group_member.sender_view(m.sender_wxid, info, m.sender_name)
+    sv_ms = (time.perf_counter() - _sv0) * 1000
+
+    _wm0 = time.perf_counter()
+    payload = with_media_id(m.payload, m.content)
+    wm_ms = (time.perf_counter() - _wm0) * 1000
+
+    if _timing is not None:
+        _timing["sv_ms"] = sv_ms
+        _timing["wm_ms"] = wm_ms
+
     return {
         "id": m.id,
         "msg_type": m.msg_type,
         "direction": m.direction,
-        **group_member.sender_view(m.sender_wxid, info, m.sender_name),
+        **sender_parts,
         "content": m.content,
-        "payload": with_media_id(m.payload, m.content),  # 引用图片注入 media_id，前端渲染缩略图
-        "operator_name": m.operator_name or "",  # 发出消息的操作人快照（气泡徽章）
+        "payload": payload,
+        "operator_name": m.operator_name or "",
         "create_time": m.create_time.strftime("%Y-%m-%d %H:%M:%S"),
         "status": m.status,
     }
