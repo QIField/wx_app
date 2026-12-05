@@ -47,18 +47,12 @@ def init_app(app):
 
 def _remark_enabled(conversation_id):
     """该会话是否开启了自动报价（群聊看群级配置，单聊看联系人级配置）。"""
+    from backend.services.quote_utils import _check_auto_quote_enabled
     conv = Conversation.query.filter_by(id=conversation_id).first()
     if conv is None:
         return False
     scope = "group" if conv.chat_type == Conversation.CHAT_GROUP else "user"
-    q = ContactRemarkConfig.query.filter_by(
-        scope_type=scope, target_wxid=conv.wxid, deleted_at=None,
-    )
-    row = q.filter(ContactRemarkConfig.openid == conv.openid).first()
-    if row is None:
-        # 兼容迁移过渡：早期数据 openid 为 NULL
-        row = q.filter(ContactRemarkConfig.openid.is_(None)).first()
-    return bool(row.auto_quote_enabled) if row else False
+    return _check_auto_quote_enabled(conv.wxid, scope, conv.openid)
 
 
 def is_eligible(conversation_id, message_time=None) -> bool:

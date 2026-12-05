@@ -1,6 +1,10 @@
 """自动报价工具函数。独立模块，避免 auto_quote ↔ quote_analyzer 循环依赖。
 
-内容：focus 窗口过滤、空壳 scene 检测、剥 VIN/OE 正则。
+内容：
+  1. focus 窗口过滤、空壳 scene 检测、剥 VIN/OE 正则
+  2. auto_quote_enabled 开关查询（入口层 + 分析层共用）
+  3. AI 兜底后处理：_msg_id 关联 + 报价话术过滤
+
 被 auto_quote.py 和 quote_analyzer.py 共同使用。
 """
 import logging
@@ -103,3 +107,119 @@ def _filter_focus_by_time(new_msgs, source="hook") -> set:
             source, anchor_time, cutoff, len(focus), skipped,
         )
     return focus
+
+
+# ---------- auto_quote_enabled 开关查询 ----------
+
+def _check_auto_quote_enabled(wxid, scope, openid=None):
+    """查询指定联系人/群的 auto_quote_enabled 开关。
+
+    查 ContactRemarkConfig：scope_type + target_wxid + openid 精确命中；
+    openid 为空或没匹配 → 兼容迁移过渡（openid 为 NULL 的旧行）。
+    完全无记录或开关值为 False → 返回 False。
+
+    入口层 auto_quote._remark_enabled 和分析层 quote_analyzer 兜底共用此函数，
+    避免两处各自写一遍同样的查询逻辑。
+    """
+    from backend.models.contact_remark_config import ContactRemarkConfig
+    q = ContactRemarkConfig.query.filter_by(
+        scope_type=scope, target_wxid=wxid, deleted_at=None,
+    )
+    row = None
+    if openid:
+        row = q.filter(ContactRemarkConfig.openid == openid).first()
+    if row is None:
+        row = q.filter(ContactRemarkConfig.openid.is_(None)).first()
+    return bool(row.auto_quote_enabled) if row else False
+
+
+# ---------- AI 兜底后处理 ----------
+
+def _attach_msg_id_to_scenes(scenes, messages, focus_ids):
+    """给 scenes 补上 _msg_id（AI 兜底返回的没有这个字段）。
+
+    rule_extract 路径在生成 scene 时已经显式 set 了 _msg_id。
+    但 AI 兜底（extract_parts）返回的 scenes 不含 message.id——传给 AI 的
+    chat_content 只带了时间/昵称/标签/内容，没传 id，AI 也回不出来。
+
+    策略（从精确到宽松）：
+      1. scene.inquiry_content 是某条 IN 消息 content 的子串 → 精确命中
+      2. scene 含 OE 号（6+位数字）且某条 IN 消息也含相同 OE → OE 匹配
+      3. 以上都找不到 → 关联到 focus IN 中 id 最小的那条（最早的新询价）
+
+    同一条消息被多个 scene 关联是允许的（一条消息可拆成多个 scene）。
+    """
+    if not scenes:
+        return scenes
+
+    # focus 里的 IN 消息（候选池）
+    focus_ins = [
+        m for m in messages
+        if m.direction == Message.DIR_IN
+        and (focus_ids is None or m.id in focus_ids)
+    ]
+    # 没有 focus IN → 退回全窗口 IN 消息
+    candidates = focus_ins or [m for m in messages if m.direction == Message.DIR_IN]
+    if not candidates:
+        return scenes
+
+    def _norm(s):
+        return re.sub(r'\s+', '', (s or ''))
+
+    for s in scenes:
+        if s.get('_msg_id'):
+            continue  # rule_extract 已经加过了
+
+        ic_norm = _norm(s.get('inquiry_content'))
+        matched = None
+
+        # 1. 子串匹配（双向）
+        if ic_norm:
+            for m in candidates:
+                m_norm = _norm(m.content)
+                if ic_norm and (ic_norm in m_norm or m_norm in ic_norm):
+                    matched = m
+                    break
+
+        # 2. OE 号匹配（scene 的 6+ 位数字在某条消息里也存在）
+        if matched is None and ic_norm:
+            scene_digits = set(re.findall(r'\d{6,}', ic_norm))
+            if scene_digits:
+                for m in candidates:
+                    msg_digits = set(re.findall(r'\d{6,}', _norm(m.content)))
+                    if scene_digits & msg_digits:
+                        matched = m
+                        break
+
+        # 3. 兜底：最早的 focus IN 消息
+        if matched is None:
+            matched = min(candidates, key=lambda m: m.id)
+
+        s['_msg_id'] = matched.id
+
+    return scenes
+
+
+def _filter_ai_quote_reply(scenes):
+    """AI 兜底可能把报价话术当成询价 → 过滤掉。
+
+    现有 _looks_like_quote_reply 只在"消息级别"做过滤（整条消息是报价话术才跳过），
+    但 AI 兜底返回的 scene 可能把客户发来的报价转发文本、或者多消息拼接片段里的
+    报价话术当成询价返回——这些 scene 的 inquiry_content 里含 ¥/￥+数字，
+    但原始单条消息本身不是完整报价话术，所以消息级过滤漏过了。
+    这里在 dispatch 前再兜一次 scene 级过滤。
+    """
+    from backend.services.rule_extract import _looks_like_quote_reply
+
+    kept, filtered = [], []
+    for s in scenes:
+        if _looks_like_quote_reply(s.get('inquiry_content') or ''):
+            filtered.append(s)
+        else:
+            kept.append(s)
+    if filtered:
+        log.info(
+            "AI 兜底过滤掉 %d 条报价话术场景 inquiry_content=%s",
+            len(filtered), [s.get('inquiry_content', '')[:40] for s in filtered[:3]],
+        )
+    return kept
