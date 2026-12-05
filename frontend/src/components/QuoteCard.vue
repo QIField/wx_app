@@ -141,20 +141,20 @@ const carModelStr = computed(() => {
   return car.value.saleModelName
     || [car.value.brandName, car.value.model, car.value.yearPattern ? `${car.value.yearPattern}款` : '', car.value.displacement, car.value.fuel].filter(Boolean).join(' ')
 })
+/** 是否有有效车辆识别信息：VIN 或车型至少有一个非空 */
+const hasCarInfo = computed(() => {
+  if (carVIN.value) return true
+  if (carModelStr.value && carModelStr.value !== '—') return true
+  return false
+})
 
 /** 配件清单（items 数组，展开态用） */
 const partList = computed(() => {
   const items = pricing.value.items || []
-  return items.map(it => {
-    const firstChild = it.product?.child?.[0] || {}
-    return {
-      oe: it.oe,
-      name: it.part || it.product?.product_name || it.product?.name || it.oe,
-      brand: firstChild.brand_name || '',
-      cost: firstChild.cost_price || '',
-      remark: firstChild.quote_product_remark || '',
-    }
-  })
+  return items.map(it => ({
+    oe: it.oe,
+    name: it.part || it.product?.product_name || it.product?.name || it.oe,
+  }))
 })
 const itemCount = computed(() => partList.value.length)
 const itemsSummary = computed(() => {
@@ -244,17 +244,17 @@ function openDetail() { emit('open-detail', p.value.id) }
     <div class="qc-body" ref="bodyRef">
       <div class="qc-body-inner">
 
-        <!-- ====== 车辆识别信息 ====== -->
-        <div class="qc-block">
+        <!-- ====== 车辆识别信息（VIN 或车型至少有一个有效值才展示） ====== -->
+        <div class="qc-block" v-if="hasCarInfo">
           <div class="qc-block-title">
             <span class="qc-block-num">01</span>车辆识别信息
           </div>
           <div class="qc-kv-list">
-            <div class="qc-kv">
+            <div class="qc-kv" v-if="carVIN">
               <span class="qc-k">VIN</span>
-              <span class="qc-v num">{{ carVIN || '—' }}</span>
+              <span class="qc-v num">{{ carVIN }}</span>
             </div>
-            <div class="qc-kv">
+            <div class="qc-kv" v-if="carModelStr && carModelStr !== '—'">
               <span class="qc-k">车型</span>
               <span class="qc-v">{{ carModelStr }}</span>
             </div>
@@ -264,7 +264,7 @@ function openDetail() { emit('open-detail', p.value.id) }
         <!-- ====== 配件清单 ====== -->
         <div class="qc-block" v-if="tpl === 'normal'">
           <div class="qc-block-title">
-            <span class="qc-block-num">02</span>配件清单
+            <span class="qc-block-num">{{ hasCarInfo ? '02' : '01' }}</span>配件清单
             <span class="qc-block-meta">{{ itemCount }} 项</span>
           </div>
           <div class="qc-parts">
@@ -274,8 +274,6 @@ function openDetail() { emit('open-detail', p.value.id) }
                 <div class="qc-part-name">{{ it.name }}</div>
                 <div class="qc-part-meta">
                   <span class="qc-part-oe num" v-if="it.oe">OE {{ it.oe }}</span>
-                  <span class="qc-part-brand" v-if="it.brand">{{ it.brand }}</span>
-                  <span class="qc-part-cost num" v-if="it.cost">¥{{ it.cost }}</span>
                 </div>
               </div>
             </div>
@@ -515,13 +513,6 @@ function openDetail() { emit('open-detail', p.value.id) }
   font-size: 11px; color: #8C959F;
 }
 .qc-part-oe { color: #64748B; }
-.qc-part-brand {
-  padding: 1px 7px; border-radius: 10px;
-  background: #F1F5F9; color: #475569; font-weight: 500;
-}
-.qc-part-cost {
-  color: #2563EB; font-weight: 600;
-}
 
 /* 空态 / 错误 */
 .qc-empty {
