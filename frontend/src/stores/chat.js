@@ -135,6 +135,8 @@ export const useChatStore = defineStore('chat', {
     hasMoreBefore: false,  // 还有更早的记录可翻（往上滚到顶触发）
     hasMoreAfter: false,   // 还有更晚的记录可翻（往下滚到底触发；定位场景补齐上下文时用）
     loadingMore: false,
+    entryReadAt: null,   // 本次进会话前的最后已读时间（用于定位未读消息；markCurrentRead 之前存）
+    messagesLoaded: 0,   // loadMessages 完成计数器（ChatPanel 用它对齐"真实数据已就绪"的时机）
     devices: [],         // 绑定的聊天账号卡片 [{openid, remark, display_name, online, unread}]
     activeOpenid: '',    // 当前查看的聊天账号（缺省=第一个绑定）
     switchingDevice: false, // 切换账号中：全局 loading 锁，阻止重复点击/其他操作
@@ -272,6 +274,7 @@ export const useChatStore = defineStore('chat', {
         this.hasMoreAfter = !!data.next_after_id
         convCachePut(this.activeOpenid, id, this.currentMessages, this.hasMoreBefore, this.hasMoreAfter)
         prewarmThumbs(data.messages)
+        this.messagesLoaded++ // ← 告诉 ChatPanel：真实数据已就绪，可算未读位置了
         if (this._perfT0 != null) {
           const total = performance.now() - this._perfT0
           this._perfT0 = null
@@ -290,6 +293,10 @@ export const useChatStore = defineStore('chat', {
 
     async selectConversation(id) {
       this._perfT0 = performance.now() // [perf] 点击会话瞬间
+      const conv = this.conversations.find((c) => c.id === id)
+      // 先记下旧 last_read_at——markCurrentRead 里会调后端 PATCH 把它刷成 now()，
+      // 所以必须在 markRead 之前存下来，ChatPanel 算未读位置时用这个值
+      this.entryReadAt = conv?.last_read_at || null
       this.currentId = id
       // 点列表选择会话也标记已读：红点立即消失并落库（点击会话窗口内容同样清零）
       this.markCurrentRead()

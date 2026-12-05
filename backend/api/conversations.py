@@ -222,6 +222,8 @@ def update_conversation(conversation_id):
         if not isinstance(body["read"], bool):
             return jsonify(code=400, msg="read 仅支持 true/false"), 400
         conv.unread_count = 0 if body["read"] else 1
+        if body["read"]:
+            conv.last_read_at = db.func.now()
         changed = True
 
     if not changed:
@@ -402,6 +404,22 @@ def locate_message(conversation_id, message_id):
     ctx = request.args.get("ctx", 30, type=int)
     ctx = max(1, min(ctx, MAX_PAGE_SIZE // 2))
 
+    # 先纯按 message_id 反查这条消息真实属于哪个会话（不信任前端传来的 conv_id）。
+    # 已观察到 HistoryDialog 跨会话搜索时 item.convId 可能错绑，
+    # 而 QuoteCard 的 message_id 也可能和它自己归属的 conv_id 不一致。
+    real_conv_id = db.session.query(Message.conversation_id).filter(
+        Message.id == message_id,
+    ).scalar()
+    if real_conv_id is None:
+        current_app.logger.warning("[locate] message#%d 在全库不存在", message_id)
+        return jsonify(code=404, msg="消息不存在"), 404
+    if real_conv_id != conversation_id:
+        current_app.logger.info(
+            "[locate] conv_id 自动修正：请求 %s → 真实 %s（message#%d）",
+            conversation_id, real_conv_id, message_id,
+        )
+        conversation_id = real_conv_id
+
     conv = _my_conversation(conversation_id)
     if conv is None:
         return jsonify(code=404, msg="会话不存在"), 404
@@ -413,7 +431,7 @@ def locate_message(conversation_id, message_id):
         Message.deleted_at.is_(None),
     ).first()
     if target is None:
-        return jsonify(code=404, msg="消息不存在"), 404
+        return jsonify(code=404, msg="消息不存在（已撤回或软删）"), 404
     anchor_time, anchor_id = target
 
     # 往更早方向查 ctx 条
@@ -598,6 +616,7 @@ def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False):
         "muted": c.muted,
         "last_msg": c.last_msg,
         "last_msg_at": c.last_msg_at.strftime("%Y-%m-%d %H:%M:%S") if c.last_msg_at else None,
+        "last_read_at": c.last_read_at.strftime("%Y-%m-%d %H:%M:%S") if c.last_read_at else None,
     }
 
 

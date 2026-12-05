@@ -24,6 +24,7 @@ import HistoryDialog from './HistoryDialog.vue'
 const chat = useChatStore()
 const scroller = ref(null)
 const composerRef = ref(null)
+const rootRef = ref(null) // 根元素：用于监听 v-show 可见性变化
 
 /* 右侧「客户资料」侧栏：点头像 / 顶部备注名展开，统一备注配置入口 */
 const { side, peerLabel, openPeerSide, onRowProfile, onSideSaved } = usePeerSidePanel()
@@ -91,15 +92,8 @@ async function onHistoryLocate(item) {
 
     const targetEl = document.querySelector(`[data-mid="${item.id}"]`)
     if (targetEl) {
-      const wrap = scrollWrap()
       highlightMsgId.value = item.id
-      if (wrap) {
-        // 居中：相对滚动容器偏移 + 补偿到容器中线
-        const targetRect = targetEl.getBoundingClientRect()
-        const wrapRect = wrap.getBoundingClientRect()
-        const offsetInWrap = targetRect.top - wrapRect.top + wrap.scrollTop
-        wrap.scrollTop = offsetInWrap - wrap.clientHeight / 2 + targetRect.height / 2
-      }
+      centerOn(targetEl)
     } else {
       console.warn('[ChatPanel] locateMessage: locate 接口命中 index=%d 但 DOM data-mid 不存在，保底滚到底', targetIndex)
       stickBottom()
@@ -149,6 +143,29 @@ onMounted(() => {
 })
 onBeforeUnmount(() => composerRO?.disconnect())
 
+/* ---------- v-show 可见性变化：从 display:none 切回 block 时，
+   如果 selectConversation 已经在隐藏期间执行完了，所有 watch 都不会再触发，
+   但 scrollTop 还停在 0 或错误位置。
+   MutationObserver 监听根元素 style 属性（v-show 改 display 时触发），
+   offsetParent 从 null 变成有值 → 补一次 finalizePosition。 */
+let visibilityMO = null
+let prevOffsetParent = null
+onMounted(() => {
+  const root = rootRef.value
+  if (!root) return
+  prevOffsetParent = root.offsetParent
+  visibilityMO = new MutationObserver(() => {
+    const cur = root.offsetParent
+    if (cur !== prevOffsetParent && cur !== null) {
+      // 刚从 display:none 切回可见
+      finalizePosition()
+    }
+    prevOffsetParent = cur
+  })
+  visibilityMO.observe(root, { attributes: true, attributeFilter: ['style', 'class'] })
+})
+onBeforeUnmount(() => visibilityMO?.disconnect())
+
 /* 骨架屏：进会话先给呼吸占位，行数按聊天区高度铺满 */
 const { skeletonRows } = useChatSkeleton(scroller)
 
@@ -191,6 +208,16 @@ async function compensatePrepend() {
   await nextTick()
   const w = scrollWrap()
   if (w) w.scrollTop = w.scrollHeight - prevH + prevTop
+}
+
+/** 把消息 DOM 居中滚到可视区。onHistoryLocate 和未读定位共用。 */
+function centerOn(el) {
+  const wrap = scrollWrap()
+  if (!wrap) return
+  const targetRect = el.getBoundingClientRect()
+  const wrapRect = wrap.getBoundingClientRect()
+  const offsetInWrap = targetRect.top - wrapRect.top + wrap.scrollTop
+  wrap.scrollTop = offsetInWrap - wrap.clientHeight / 2 + targetRect.height / 2
 }
 
 /* 媒体加载完成由 MessageRow emit mediaload 通知，贴底锚定见 maybeStickBottom */
@@ -254,6 +281,46 @@ watch(() => [chat.currentId, chat.activeOpenid], () => {
   exitMulti()
   clearSelection()
 })
+
+/* 最终位置：贴底 vs 未读定位。
+   entryReadAt 存在 + 能算出 firstUnreadIdx → 居中定位那条；
+   否则 → stickBottom()。两种场景共用，保证 scrollHeight 已正确后再算。 */
+let finalizeSeq = 0
+async function finalizePosition() {
+  const wrap = scrollWrap()
+  if (!wrap) return
+  if (chat.loadingMessages || !chat.currentId || !chat.currentMessages.length) return
+
+  const seq = ++finalizeSeq
+  await nextTick()
+  if (seq !== finalizeSeq) return // 期间又被调用，放弃这次
+  await new Promise((r) => requestAnimationFrame(r))
+
+  // 等 DOM 稳定后再检查一次 scrollWrap 还在
+  const wrapNow = scrollWrap()
+  if (!wrapNow) return
+
+  const { entryReadAt, currentMessages: msgs } = chat
+  if (entryReadAt) {
+    const tEntry = new Date(String(entryReadAt).replace(' ', 'T'))
+    const idx = msgs.findIndex((m) => new Date(String(m.create_time).replace(' ', 'T')) > tEntry)
+    if (idx > 0) {
+      const el = document.querySelector(`.msgs [data-mid="${msgs[idx].id}"]`)
+      if (el) { centerOn(el); return }
+    }
+  }
+  stickBottom()
+}
+
+/* 未读定位：只在 loadMessages 真正完成后（messagesLoaded 递增）才触发，
+   确保用真实数据（而非缓存快照）算出第一条未读消息的位置。 */
+watch(
+  () => [chat.messagesLoaded, chat.entryReadAt, chat.currentId],
+  ([loaded, entryAt, id]) => {
+    if (!loaded || !entryAt || !id) return
+    finalizePosition()
+  },
+)
 
 /* ---------- 消息右键菜单 ---------- */
 const menu = ref(null) // { msg, x, y }；null 即收起
@@ -325,7 +392,7 @@ defineExpose({ locateMessage: onHistoryLocate })
 
 <template>
   <!-- 鼠标在会话窗口内任意位置按下即算已读（含标题栏、消息区、空白、输入框、拖拽条） -->
-  <div class="chat" @mousedown="chat.markCurrentRead()">
+  <div class="chat" ref="rootRef" @mousedown="chat.markCurrentRead()">
     <div class="chat-main" v-loading="locating" element-loading-text="定位聊天气泡中…">
     <div class="head">
       <template v-if="chat.currentConv">
