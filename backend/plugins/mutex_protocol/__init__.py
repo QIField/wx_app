@@ -239,6 +239,6 @@ def should_process(conversation_id: int, openid: str) -> bool:
         return False
 
     except Exception as exc:
-        # 任何异常都兜底放行 —— 插件不能阻断业务
-        log.exception("MutexProtocol should_process 异常 (兜底放行): %s", exc)
-        return True
+        # 异常兜底静默丢弃——宁可丢也不重复（dispatch 层幂等兜底二次放行）
+        log.exception("MutexProtocol should_process 异常 (兜底静默): %s", exc)
+        return False

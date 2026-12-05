@@ -170,21 +170,46 @@ def _fill_sender_name(scene, conversation_id):
 def dispatch(conversation_id, scenarios, blacklist):
     """场景落表（同一 conversation 可多条），返回写入行 list。
 
-    只做空场景过滤（vin/part/oem 全 None 的不入表），不做 sent 查重——
-    上游增量分析已负责防重复，客户合法的二次询价应该落表。
+    三道闸门：
+    1. 空场景过滤（vin/part/oem 全 None 的不入表）
+    2. 同 message_id 幂等：已存在 QuoteInquiry 的 → 跳过（兜底防多设备并发）
+       为什么用 message_id 而不是 oem_no？
+       —— message_id 是聊天气泡唯一 ID，同一条消息被两台设备同时分析才会重复；
+       —— 客户发两条独立消息报同一个 OE 是合法二次询价，应该落表。
     """
     rows = []
     skipped_empty = 0
+    skipped_exist = 0
+
+    # P0 兜底：批量查这批 scenes 的 _msg_id 哪些已落库
+    msg_ids = [s.get("_msg_id") for s in scenarios if s.get("_msg_id")]
+    existing_ids = set()
+    if msg_ids:
+        existing_ids = set(
+            row[0] for row in
+            db.session.query(QuoteInquiry.message_id)
+            .filter(QuoteInquiry.conversation_id == conversation_id)
+            .filter(QuoteInquiry.message_id.in_(msg_ids))
+            .filter(QuoteInquiry.deleted_at.is_(None))
+            .all()
+        )
 
     for s in scenarios:
-        # 空场景过滤：vin/part/oem 全 None → 不入表
+        # 空场景过滤
         if not any([s.get("vin"), s.get("part_name"), s.get("oem_no")]):
             skipped_empty += 1
             continue
 
+        # 幂等过滤：同 message_id 已存在 → 跳过（多设备并发兜底）
+        scene_msg_id = s.get("_msg_id")
+        if scene_msg_id and scene_msg_id in existing_ids:
+            skipped_exist += 1
+            log.info("dispatch conv=%s 跳过已存在 message_id=%s", conversation_id, scene_msg_id)
+            continue
+
         row = QuoteInquiry(
             conversation_id=conversation_id,
-            message_id=s.get("_msg_id") or None,
+            message_id=scene_msg_id,
             sender_name=_fill_sender_name(s, conversation_id),
             vin=_clean(s.get("vin")),
             part_name=_clean(s.get("part_name")),
@@ -197,10 +222,10 @@ def dispatch(conversation_id, scenarios, blacklist):
         db.session.add(row)
         rows.append(row)
 
-    if skipped_empty:
+    if skipped_empty or skipped_exist:
         log.info(
-            "dispatch conv=%s 跳过 empty=%d",
-            conversation_id, skipped_empty,
+            "dispatch conv=%s 跳过 empty=%d exist=%d 新增=%d",
+            conversation_id, skipped_empty, skipped_exist, len(rows),
         )
 
     if rows:
