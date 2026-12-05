@@ -6,6 +6,7 @@ processing_result 的 dict/JSON 字符串归一，以及未知字段名的多候
 供 group_profile / friend_profile 复用。
 """
 import json
+import re
 import time
 import uuid as uuid_lib
 
@@ -36,16 +37,17 @@ def query_record(module, get_action, task_uuid, openid="", retries=QUERY_RETRY):
 
 
 def query_record_once(module, get_action, task_uuid, openid=""):
-    """单次查询，不重试。返回本 uuid 的已完成任务记录或 None。
+    """单次查询，不重试。返回本任务的已完成记录或 None。
 
-    2026-10-30 实测：任务记录在下发后立即出现，processing_result 要晚几秒
-    才填充（群资料/好友资料同款竞态）；记录存在但结果还没生成视为未完成，
-    返回 None 交由上层重试（query_record）或下轮收割（两段流水线）。
+    中间方接口契约（api.md L346-352）：
+    - get_xxx 查询接口用 uuid 做唯一查询条件（公共参数 openid 是设备鉴权，不过滤结果集）
+    - data 是任务记录数组，每条的 uuid 字段 = 你查询时传的 uuid
+    - 任务未完成 → processing_result 是"处理中"类文案，ret=None
+    - 该 uuid 无记录 → data: []
 
-    2026-12-04 兼容：部分接口中间方直接把业务结果对象放在 data 里
-    （{ret, msg, data}），不再包任务记录数组。检测到这种形态时，
-    直接构造一条伪任务记录（加 uuid + processing_result），
-    下游 unwrap_result 无需改动。
+    兼容：部分接口中间方直接把业务结果对象放在 data 里
+    （{ret, msg, data}），不再包任务记录数组——检测到这种形态时，
+    直接构造一条伪任务记录，下游 unwrap_result 无需改动。
     """
     body = client.call(module, get_action, {}, uuid=task_uuid, openid=openid)
     raw = body.get("data") if isinstance(body, dict) else None
@@ -60,10 +62,13 @@ def query_record_once(module, get_action, task_uuid, openid=""):
         rows = rows.get("list") or []
     if not isinstance(rows, list):
         return None
+
     for row in rows:
-        if not isinstance(row, dict) or row.get("uuid") != task_uuid:
+        if not isinstance(row, dict):
             continue
-        # ret==200/500 等都是"已出结果"；没有 ret 说明中间方还没处理完
+        # uuid 精确匹配 + ret 已生成（任务完成）
+        if row.get("uuid") != task_uuid:
+            continue
         if as_dict(row.get("processing_result")).get("ret") is None:
             continue
         return row
@@ -84,16 +89,58 @@ def unwrap_result(record):
 
 
 def as_dict(value):
-    """processing_result 可能是 dict 或 JSON 字符串（2026-10-29 实测），统一转 dict。"""
+    """processing_result 可能是 dict 或 JSON 字符串，统一转 dict。
+
+    中间方对成员很多的大群，processing_result 生成时 memberList 序列化
+    输出被截断 → JSON 不完整 → 标准 json.loads 会失败。这里加容错：
+    用正则从截断字符串里抠出关键字段（ret / data.nickName / data.smallHeadImgUrl），
+    让 unwrap_result 至少能拿到 ret=200 + 群名 + 头像，成员名册后续可单独补。
+    """
     if isinstance(value, dict):
         return value
     if isinstance(value, str) and value:
         try:
             obj = json.loads(value)
             return obj if isinstance(obj, dict) else {}
-        except ValueError:
-            return {}
+        except (ValueError, TypeError):
+            return _salvage_truncated_json(value)
     return {}
+
+
+def _salvage_truncated_json(text):
+    """截断 JSON 容错解析：抠出 ret 和 data 里的关键字段。
+
+    匹配点：中间方大群 memberList 序列化后长度超 60KB 会在最后一个成员对象
+    的 bigHeadImgUrl 字段处截断（见 2026-12-05 匿名 11CD4B 群案例），
+    外层 ret / nickName / smallHeadImgUrl 都在字符串前 500 字符内，
+    不会被截断。
+    """
+
+    # ret 字段："ret": 200 或 "ret": "200"
+    ret_match = re.search(r'"ret"\s*:\s*"?(\d+)"?', text)
+    if not ret_match:
+        return {}
+    ret = int(ret_match.group(1))
+
+    # nickName 字段：在 "data": {...} 里
+    nick_match = re.search(r'"nickName"\s*:\s*"([^"]*)"', text)
+    avatar_match = re.search(r'"smallHeadImgUrl"\s*:\s*"([^"]*)"', text)
+    big_avatar_match = re.search(r'"bigHeadImgUrl"\s*:\s*"([^"]*)"', text)
+    owner_match = re.search(r'"chatRoomOwner"\s*:\s*"([^"]*)"', text)
+
+    data = {}
+    if nick_match:
+        data["nickName"] = nick_match.group(1)
+    avatar = avatar_match.group(1) if avatar_match else None
+    big_avatar = big_avatar_match.group(1) if big_avatar_match else None
+    if avatar:
+        data["smallHeadImgUrl"] = avatar
+    elif big_avatar:
+        data["smallHeadImgUrl"] = big_avatar
+    if owner_match:
+        data["chatRoomOwner"] = owner_match.group(1)
+
+    return {"ret": ret, "msg": "", "data": data}
 
 
 def pick(mapping, keys):

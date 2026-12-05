@@ -277,6 +277,13 @@ def refresh_groups_now(openid, groups):
 
 
 def apply_group_info(conv_id, wxid, info):
+    """落库群资料并清理失败计数。
+
+    注意：调用方保证 info 是 truthy（parse_group_info 成功返回了有效 dict），
+    所以无论本次 db 层面有没有实质变更（changed=False），都应清理 _fail_counts——
+    否则只要中间方偶发一次异常（ConnectTimeoutError/ret!=200），就会把这条群"锁死"
+    在 MAX_FAIL_RETRY=5 的门槛上，直到 Flask 进程重启才能恢复。
+    """
     from backend.sync.contact_remark_sync import upsert_group_remark
 
     conv = db.session.get(Conversation, conv_id)
@@ -295,10 +302,13 @@ def apply_group_info(conv_id, wxid, info):
     # 中间方群备注 → ContactRemarkConfig (scope=group)
     if upsert_group_remark(wxid, info.get("remark"), conv.openid):
         changed = True
+    # 无论 changed 是否为 True，info truthy 就说明中间方给了有效结果，
+    # 失败计数必须清零——这是"解套"的关键一步
+    key = (conv.openid, conv.wxid)
     if changed:
         db.session.commit()
-        _fail_counts.pop((conv.openid, conv.wxid), None)
         broadcast("conv_updated", {"conversation_id": conv.id})
+    _fail_counts.pop(key, None)
 
 
 def parse_group_info(record, openid="", wxid=""):
