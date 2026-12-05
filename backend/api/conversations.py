@@ -231,14 +231,18 @@ def update_conversation(conversation_id):
     return jsonify(code=0, msg="success", data=_conv_json(conv))
 
 
-def _fetch_conversation_page(conversation_id, openids, page_size, before_id):
+def _fetch_conversation_page(conversation_id, openids, page_size, before_id=None, after_id=None):
     """会话归属校验 + 消息一页合并为一次 SQL 往返（远程库每次往返 25~35ms）。
 
     排序以 create_time 为主（真实发送时间），id 为次排序（同时间戳时稳定有序）。
-    用时间戳翻页：before_id 实际传的是上一页最早消息的 create_time + id 组合。
-    翻页条件：create_time < 上一页最小 create_time，或 create_time 相同但 id 更小。
+    翻页方向：
+      - before_id：拿更早一页（滚到顶触发）
+      - after_id：拿更晚一页（滚到底触发，定位场景补齐上下文时用）
+      - 两者都不传：拿最新的一页
+    两者同时传时 after_id 优先（冲突场景取更晚）。
 
-    返回 (conv, rows)；conv 为 None 表示归属未命中（跨账号/已删除/无消息兜底交给调用方）。
+    返回 (conv, rows)；rows 按时间正序（list_messages 里会反转）；
+    conv 为 None 表示归属未命中（跨账号/已删除/无消息兜底交给调用方）。
     """
     conv, rows = None, []
     if not openids:
@@ -253,8 +257,28 @@ def _fetch_conversation_page(conversation_id, openids, page_size, before_id):
             Message.deleted_at.is_(None),
         )
     )
+    if after_id:
+        # after_id 方向：拿比锚点更晚的一页（升序 limit）
+        anchor = db.session.query(Message.create_time, Message.id).filter(
+            Message.id == after_id,
+            Message.conversation_id == conversation_id,
+            Message.deleted_at.is_(None),
+        ).first()
+        if anchor is not None:
+            anchor_time, anchor_id = anchor
+            mq = mq.where(
+                (Message.create_time > anchor_time)
+                | ((Message.create_time == anchor_time) & (Message.id > anchor_id))
+            )
+        pairs = db.session.execute(
+            mq.order_by(Message.create_time.asc(), Message.id.asc()).limit(page_size)
+        ).all()
+        if pairs:
+            conv, rows = pairs[0][0], [p[1] for p in pairs]
+        return conv, rows
+
     if before_id:
-        # before_id 是上一页最早消息的 id，同时拿到它的 create_time 做翻页锚点
+        # before_id 方向：拿比锚点更早的一页（降序 limit 后调用方会 reverse）
         anchor = db.session.query(Message.create_time, Message.id).filter(
             Message.id == before_id,
             Message.conversation_id == conversation_id,
@@ -277,16 +301,31 @@ def _fetch_conversation_page(conversation_id, openids, page_size, before_id):
 @bp.get("/api/conversations/<int:conversation_id>/messages")
 @require_role()
 def list_messages(conversation_id):
-    """聊天记录：时间正序，?before_id 游标翻页（拿上一页最小 id 往前翻）。
+    """聊天记录：时间正序，支持双向翻页游标。
 
-    附 [perf] 分段耗时日志（merged 合并查询 / fallback 补查 / assemble 组装）。
+    Query params:
+        page_size   可选，默认 50，最大 200
+        before_id   可选，往前翻（拿比这个 id 更早的一页）
+        after_id    可选，往后翻（拿比这个 id 更晚的一页）；同时传 after_id 优先
+                    两者都不传 → 拿最新一页
+
+    返回:
+        conversation  会话快照
+        messages      时间正序的一页消息
+        next_before_id  往前翻的游标（没有更早的了为 null）
+        next_after_id   往后翻的游标（没有更晚的了为 null）
+                        首次打开（不带任何翻页参数）时 after_id=null，
+                        因为最新一页后面没东西了；翻页时各自独立计算。
     """
     _t0 = time.perf_counter()
     page_size = request.args.get("page_size", DEFAULT_PAGE_SIZE, type=int)
     page_size = max(1, min(page_size, MAX_PAGE_SIZE))
     before_id = request.args.get("before_id", type=int)
+    after_id = request.args.get("after_id", type=int)
 
-    conv, rows = _fetch_conversation_page(conversation_id, _my_openids(), page_size, before_id)
+    conv, rows = _fetch_conversation_page(
+        conversation_id, _my_openids(), page_size, before_id, after_id
+    )
     _t1 = time.perf_counter()
 
     fallback_ms = 0.0
@@ -298,26 +337,135 @@ def list_messages(conversation_id):
         if conv is None:
             return jsonify(code=404, msg="会话不存在"), 404
 
-    rows.reverse()  # 库里倒序取最新一页，翻转成正序给前端
+    # before_id / 无游标 → rows 是降序取的，翻正序；
+    # after_id → 升序取的，已经是正序，不再翻转
+    if not after_id:
+        rows.reverse()
 
     # 群消息发言人资料：存库是 wxid 原文，展示时实时关联群成员名册（单聊返回空映射）
     sender_map = group_member.sender_map_for(conv, [m.sender_wxid for m in rows])
 
-    has_more = len(rows) == page_size
+    # 双向游标：独立算
+    # next_before_id = 本页最老那条的 id（有更早的可往前翻），空 list 时 None
+    # next_after_id  取决于当前翻页方向：
+    #   - 无游标（首次打开）: 已经是最新一页 → next_after_id=null
+    #   - before_id 翻页:     本页最新那条的 id（会话里可能还有更晚的没加载）
+    #   - after_id 翻页:      继续往后翻的游标（本页最新那条）
+    if not rows:
+        next_before_id = None
+        next_after_id = None
+    else:
+        next_before_id = rows[0].id if len(rows) == page_size else None
+        if after_id is None and before_id is None:
+            # 首次打开 → 最新一页，后面没有
+            next_after_id = None
+        else:
+            # 翻页场景 → 本页最后一条 id 作为继续往后翻的游标
+            next_after_id = rows[-1].id if len(rows) == page_size else None
+
     data = {
         "conversation": _conv_json(conv),
         "messages": [_msg_json(m, sender_map) for m in rows],
-        "next_before_id": rows[0].id if has_more and rows else None,
+        "next_before_id": next_before_id,
+        "next_after_id": next_after_id,
     }
     _t2 = time.perf_counter()
     quotes = sum(1 for m in rows if (m.payload or {}).get("quote"))
     current_app.logger.info(
-        "[perf] messages#%s merged=%.0fms fallback=%.0fms assemble=%.0fms n=%d quotes=%d",
+        "[perf] messages#%s merged=%.0fms fallback=%.0fms assemble=%.0fms n=%d quotes=%d before=%s after=%s",
         conversation_id,
         (_t1 - _t0) * 1000, fallback_ms, (_t2 - _t1) * 1000,
-        len(rows), quotes,
+        len(rows), quotes, next_before_id, next_after_id,
     )
     return jsonify(code=0, msg="success", data=data)
+
+
+@bp.get("/api/conversations/<int:conversation_id>/locate/<int:message_id>")
+@require_role()
+def locate_message(conversation_id, message_id):
+    """定位消息：一次 SQL 窗口查询拿到目标 + 前后 ctx 条上下文。
+
+    前端定位聊天气泡专用，替代"循环翻页直到找到"的串行方案（串行翻 40 页才能
+    命中目标场景，本接口只跑 1 次 SQL，快一个数量级）。
+
+    Query params:
+        ctx  可选，前后各取多少条上下文，默认 30
+
+    返回:
+        conversation   会话快照
+        messages       时间正序 [before...target...after...]，
+                       总共 2*ctx + 1 条（边界时可能更少）
+        target_index   目标消息在 messages 里的下标，前端硬跳用
+        next_before_id 如果还有更早可翻 → 本页首条 id；否则 null
+        next_after_id  如果还有更晚可翻 → 本页末条 id；否则 null
+    """
+    ctx = request.args.get("ctx", 30, type=int)
+    ctx = max(1, min(ctx, MAX_PAGE_SIZE // 2))
+
+    conv = _my_conversation(conversation_id)
+    if conv is None:
+        return jsonify(code=404, msg="会话不存在"), 404
+
+    # 找目标消息本身（同时拿到 create_time 做翻页锚点）
+    target = db.session.query(Message.create_time, Message.id).filter(
+        Message.id == message_id,
+        Message.conversation_id == conversation_id,
+        Message.deleted_at.is_(None),
+    ).first()
+    if target is None:
+        return jsonify(code=404, msg="消息不存在"), 404
+    anchor_time, anchor_id = target
+
+    # 往更早方向查 ctx 条
+    before_rows = (
+        Message.query.filter(
+            Message.conversation_id == conversation_id,
+            Message.deleted_at.is_(None),
+            (Message.create_time < anchor_time)
+            | ((Message.create_time == anchor_time) & (Message.id < anchor_id)),
+        )
+        .order_by(Message.create_time.desc(), Message.id.desc())
+        .limit(ctx)
+        .all()
+    )
+    # 往更晚方向查 ctx 条
+    after_rows = (
+        Message.query.filter(
+            Message.conversation_id == conversation_id,
+            Message.deleted_at.is_(None),
+            (Message.create_time > anchor_time)
+            | ((Message.create_time == anchor_time) & (Message.id > anchor_id)),
+        )
+        .order_by(Message.create_time.asc(), Message.id.asc())
+        .limit(ctx)
+        .all()
+    )
+
+    target_row = Message.query.filter(Message.id == message_id).first()
+    sender_map = group_member.sender_map_for(
+        conv, [m.sender_wxid for m in before_rows + [target_row] + after_rows if m]
+    )
+
+    before_json = [_msg_json(m, sender_map) for m in reversed(before_rows)]
+    target_json = _msg_json(target_row, sender_map) if target_row else None
+    after_json = [_msg_json(m, sender_map) for m in after_rows]
+
+    messages = before_json + ([target_json] if target_json else []) + after_json
+    target_index = len(before_json)
+
+    # 双向游标：
+    # next_before_id = 如果 before_rows 恰好是 ctx 条 → 说明可能还有更早的，本页首条 id
+    # next_after_id  = 如果 after_rows 恰好是 ctx 条 → 说明可能还有更晚的，本页末条 id
+    next_before_id = messages[0]["id"] if len(before_rows) == ctx and messages else None
+    next_after_id = messages[-1]["id"] if len(after_rows) == ctx and messages else None
+
+    return jsonify(code=0, msg="success", data={
+        "conversation": _conv_json(conv),
+        "messages": messages,
+        "target_index": target_index,
+        "next_before_id": next_before_id,
+        "next_after_id": next_after_id,
+    })
 
 
 @bp.get("/api/conversations/<int:conversation_id>/members")

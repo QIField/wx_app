@@ -51,13 +51,9 @@ function openHistory() {
 /* 高亮定位目标消息的 id（CSS 类名匹配） */
 const highlightMsgId = ref(null)
 
-/** 从历史弹窗点击结果 → 打开对应会话 → 循环翻页找到目标消息 → 滚动定位 + 高亮。
- *  QuoteCard 跨视图调用也走这里：item 只有 convId 没有 id 时，打开会话滚到底即可。
- *
- *  关键陷阱：后端默认一次只拉 50 条最新消息；目标消息如果更老，
- *  必须循环调用 loadOlderMessages 往前翻，最多翻 MAX_PULL 次（500 条上限），
- *  否则只翻一次就放弃 —— 用户表现为"点了没反应"。 */
-const MAX_PULL = 10 // 最多循环翻 10 页（默认页大小 50 → 最多补齐 500 条）
+/** 正在定位聊天气泡：调 locate 接口拿目标 + 上下文 → 替换消息列表 → 硬跳 + 高亮。
+ *  替代原来的"循环翻页直到找到"串行方案（后端一次 SQL 搞定，快一个数量级）。 */
+const locating = ref(false)
 
 async function onHistoryLocate(item) {
   const targetConvId = item.convId
@@ -66,59 +62,56 @@ async function onHistoryLocate(item) {
     return
   }
 
-  // 打开目标会话（如果还没打开）
-  await chat.ensureOpened(targetConvId)
-  historyVisible.value = false
+  locating.value = true
+  try {
+    // === 只有 convId 没有 id → 打开会话滚到底即可（QuoteCard 未关联具体消息的场景） ===
+    if (!item.id) {
+      await chat.ensureOpened(targetConvId)
+      historyVisible.value = false
+      await nextTick()
+      await new Promise(r => requestAnimationFrame(r))
+      locating.value = false // 解锁再滚到底
+      stickBottom()
+      return
+    }
 
-  // 等待消息渲染 + DOM 可见（v-show 切换 display 也需要一帧）
-  await nextTick()
-  await new Promise(r => requestAnimationFrame(r))
+    // ========== 阶段1：后端 locate 接口一次拿目标 + 前后 30 条上下文 ==========
+    // store 内部会切换会话 + 替换 currentMessages，返回 targetIndex
+    const { targetIndex } = await chat.locateConversationMessage(targetConvId, item.id, 30)
+    historyVisible.value = false
 
-  // === 只有 convId 没有 id → 打开会话滚到底即可（QuoteCard 未关联具体消息的场景） ===
-  if (!item.id) {
-    stickBottom()
-    return
-  }
-
-  // 循环翻页直到找到目标消息或 hasMore 耗尽（最多 MAX_PULL 次，防死循环）
-  let pullCount = 0
-  while (pullCount < MAX_PULL) {
-    const idx = chat.currentMessages.findIndex((m) => m.id === item.id)
-    if (idx >= 0) break // 找到了
-    if (!chat.hasMore) break // 没有更早可翻了
-    await chat.loadOlderMessages()
-    pullCount++
+    // 等待 DOM 渲染（timeline 重建 + 新 MessageRow 挂载）
     await nextTick()
+    await new Promise(r => requestAnimationFrame(r))
+
+    // ========== 阶段2：精确定位 + 高亮 ==========
+    locating.value = false // 解锁滚动控制权
+
+    highlightMsgId.value = null
+
+    const targetEl = document.querySelector(`[data-mid="${item.id}"]`)
+    if (targetEl) {
+      const wrap = scrollWrap()
+      highlightMsgId.value = item.id
+      if (wrap) {
+        // 居中：相对滚动容器偏移 + 补偿到容器中线
+        const targetRect = targetEl.getBoundingClientRect()
+        const wrapRect = wrap.getBoundingClientRect()
+        const offsetInWrap = targetRect.top - wrapRect.top + wrap.scrollTop
+        wrap.scrollTop = offsetInWrap - wrap.clientHeight / 2 + targetRect.height / 2
+      }
+    } else {
+      console.warn('[ChatPanel] locateMessage: locate 接口命中 index=%d 但 DOM data-mid 不存在，保底滚到底', targetIndex)
+      stickBottom()
+    }
+
+    setTimeout(() => { highlightMsgId.value = null }, 3000)
+  } catch (e) {
+    console.error('[ChatPanel] locateMessage 失败', e)
+    ElMessage.error('定位消息失败：' + (e.message || e))
+  } finally {
+    locating.value = false
   }
-
-  const finalIdx = chat.currentMessages.findIndex((m) => m.id === item.id)
-  if (finalIdx < 0) {
-    console.warn('[ChatPanel] locateMessage: 未找到目标消息 id=%d（共 %d 条，翻了 %d 页 hasMore=%s），打开会话但不滚',
-      item.id, chat.currentMessages.length, pullCount, chat.hasMore)
-    stickBottom()
-    return
-  }
-
-  console.info('[ChatPanel] locateMessage: 找到目标 id=%d，列表位置 %d / %d，翻页 %d 次',
-    item.id, finalIdx, chat.currentMessages.length, pullCount)
-
-  // 清除之前的高亮
-  highlightMsgId.value = null
-
-  // 直接用 data-mid 精确命中（MessageRow 已给 .msg 容器加了 :data-mid="msg.id"，
-  // 图片消息的 <img> 也有，所以这里无论什么消息类型都能精确定位）
-  const targetEl = document.querySelector(`[data-mid="${item.id}"]`)
-  if (targetEl) {
-    highlightMsgId.value = item.id
-    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
-  } else {
-    // DOM 还没渲染到位（极端时序），给一个保底：滚到底让用户自己找
-    console.warn('[ChatPanel] locateMessage: findIndex 命中但 DOM data-mid 不存在，保底滚到底')
-    stickBottom()
-  }
-
-  // 高亮动画后清除
-  setTimeout(() => { highlightMsgId.value = null }, 3000)
 }
 
 /* ---------- 图片全屏预览：当前会话所有图片可左右切换 ---------- */
@@ -180,9 +173,13 @@ function maybeStickBottom() {
 }
 
 function onScroll({ scrollTop }) {
+  // 滚到顶 → 往前翻更早的（hasMoreBefore）
   if (scrollTop === 0) chat.loadOlderMessages()
   const w = scrollWrap()
-  if (w) nearBottom = w.scrollHeight - scrollTop - w.clientHeight < 120
+  if (!w) return
+  // 滚到底 → 往后翻更晚的（hasMoreAfter，定位场景补齐上下文后用）
+  if (w.scrollHeight - scrollTop - w.clientHeight < 80) chat.loadNewerMessages()
+  nearBottom = w.scrollHeight - scrollTop - w.clientHeight < 120
 }
 
 /* 上翻加载旧消息的高度补偿：DOM 更新前先记滚动位置，更新后把新增高度
@@ -220,6 +217,10 @@ watch(
     // 不加会在 seen.firstId 上空指针崩溃，导致整个贴底 watch 永久失效
     const prepended = !switched && !appended && firstId !== seen.firstId
     seen = { convId: id, firstId, lastId }
+    // 定位翻页期间（locating=true）跳过所有滚动操作：
+    // watch 不再触发 compensatePrepend / stickBottom / maybeStickBottom，
+    // scrollTop 保持不动，让 DOM 在后台静默 prepend 直到阶段2解锁。
+    if (locating.value) return
     if (!scrollWrap()) return
     if (switched || appended) {
       // 贴底判定：切会话与自己发消息（文本/图片/文件等所有发送路径统一 direction=2）
@@ -231,6 +232,12 @@ watch(
       force ? stickBottom() : maybeStickBottom()
     } else if (prepended) {
       compensatePrepend()
+    } else if (nearBottom) {
+      // 兜底：缓存命中 + API 返回首尾 id 相同时（selectConversation 两步赋值），
+      // 三个分支全落空，但此时 nearBottom=true 说明用户并未主动离开底部，
+      // 补一次强制贴底，修正第一步贴在骨架屏/缓存快照上的不稳定 scrollHeight。
+      await nextTick()
+      stickBottom()
     }
   },
   { immediate: true }
@@ -319,7 +326,7 @@ defineExpose({ locateMessage: onHistoryLocate })
 <template>
   <!-- 鼠标在会话窗口内任意位置按下即算已读（含标题栏、消息区、空白、输入框、拖拽条） -->
   <div class="chat" @mousedown="chat.markCurrentRead()">
-    <div class="chat-main">
+    <div class="chat-main" v-loading="locating" element-loading-text="定位聊天气泡中…">
     <div class="head">
       <template v-if="chat.currentConv">
         <span class="peer peer-link" title="点击设置备注" @click="openPeerSide">{{ peerLabel }}</span>

@@ -4,7 +4,7 @@ import { nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   checkDeviceOnline, connectWs, fetchConversationMembers, fetchConversations, fetchDevices,
-  fetchMessages, markConversationRead, openConversation, sendMediaMessage, sendTextMessage,
+  fetchMessages, locateMessage, markConversationRead, openConversation, sendMediaMessage, sendTextMessage,
   updateConversation, uploadFile,
 } from '../api'
 import { prewarmThumbs } from '../utils/media'
@@ -132,7 +132,8 @@ export const useChatStore = defineStore('chat', {
     currentId: null,     // 当前选中的会话 id
     currentMessages: [], // 当前会话的聊天记录（时间正序）
     loadingMessages: false,
-    hasMore: false,      // 还有更早的记录可翻
+    hasMoreBefore: false,  // 还有更早的记录可翻（往上滚到顶触发）
+    hasMoreAfter: false,   // 还有更晚的记录可翻（往下滚到底触发；定位场景补齐上下文时用）
     loadingMore: false,
     devices: [],         // 绑定的聊天账号卡片 [{openid, remark, display_name, online, unread}]
     activeOpenid: '',    // 当前查看的聊天账号（缺省=第一个绑定）
@@ -228,7 +229,8 @@ export const useChatStore = defineStore('chat', {
         this.currentId = null
         this.currentMessages = []
         this.membersByConv = {} // 名册按账号隔离，换号必须清缓存
-        this.hasMore = false
+        this.hasMoreBefore = false
+        this.hasMoreAfter = false
         this.devices = devices
         this.conversations = convs
         console.info(
@@ -266,10 +268,10 @@ export const useChatStore = defineStore('chat', {
         const apiMs = performance.now() - tApi
         if (seq !== msgListSeq || this.currentId !== id) return
         this.currentMessages = dedupeMessages(data.messages)
-        this.hasMore = !!data.next_before_id
-        convCachePut(this.activeOpenid, id, this.currentMessages, this.hasMore) // A方案：刷新快照
-        prewarmThumbs(data.messages) // B方案：后台预取缩略图（fire-and-forget）
-        // [perf] 打开会话全链路计时：接口耗时 + 渲染收尾（点开瞬间记录 _perfT0 才输出）
+        this.hasMoreBefore = !!data.next_before_id
+        this.hasMoreAfter = !!data.next_after_id
+        convCachePut(this.activeOpenid, id, this.currentMessages, this.hasMoreBefore, this.hasMoreAfter)
+        prewarmThumbs(data.messages)
         if (this._perfT0 != null) {
           const total = performance.now() - this._perfT0
           this._perfT0 = null
@@ -277,14 +279,11 @@ export const useChatStore = defineStore('chat', {
           console.info(`[perf] 打开会话#${id}: 接口=${apiMs.toFixed(0)}ms 合计=${total.toFixed(0)}ms 消息数=${data.messages.length}`)
         }
       } catch (e) {
-        // 仅最新一轮失败才弹 toast，避免旧请求被取消时干扰用户
         if (seq === msgListSeq && this.currentId === id) {
           ElMessage.error(`加载消息失败：${e.message || e}`)
         }
-        // 不 rethrow——调用方（selectConversation / WebSocket 回调 / 自动重连）不需要关心
         console.warn('[chat] loadMessages 失败', id, e)
       } finally {
-        // 仅最新一轮负责骨架屏收尾：被作废的旧请求不许关掉新一轮的骨架屏
         if (seq === msgListSeq) this.loadingMessages = false
       }
     },
@@ -298,7 +297,8 @@ export const useChatStore = defineStore('chat', {
       // A方案：点过的会话先渲染快照（点击即显示、无骨架屏），随后后台静默刷新纠正
       const cached = convCacheGet(this.activeOpenid, id)
       this.currentMessages = cached ? cached.messages : []
-      this.hasMore = cached ? cached.hasMore : false
+      this.hasMoreBefore = cached ? cached.hasMoreBefore : false
+      this.hasMoreAfter = cached ? cached.hasMoreAfter : false
       this.loadingMessages = !cached
       await this.loadMessages(id)
     },
@@ -339,19 +339,57 @@ export const useChatStore = defineStore('chat', {
 
     /** 往前翻更早的记录（滚动到顶时调）。 */
     async loadOlderMessages() {
-      if (!this.currentId || !this.hasMore || this.loadingMore) return
+      if (!this.currentId || !this.hasMoreBefore || this.loadingMore) return
       const convId = this.currentId
       this.loadingMore = true
       try {
         const oldest = this.currentMessages[0]?.id
-        const data = await fetchMessages(convId, oldest)
-        // 等待期间切了会话：旧会话的翻页不得前插进新会话
+        const data = await fetchMessages(convId, { beforeId: oldest })
         if (this.currentId !== convId) return
         this.currentMessages = dedupeMessages([...data.messages, ...this.currentMessages])
-        this.hasMore = !!data.next_before_id
+        this.hasMoreBefore = !!data.next_before_id
+        this.hasMoreAfter = !!data.next_after_id
       } finally {
         this.loadingMore = false
       }
+    },
+
+    /** 往后翻更晚的记录（滚到底时调；定位场景补齐上下文后用）。 */
+    async loadNewerMessages() {
+      if (!this.currentId || !this.hasMoreAfter || this.loadingMore) return
+      const convId = this.currentId
+      this.loadingMore = true
+      try {
+        const newest = this.currentMessages[this.currentMessages.length - 1]?.id
+        const data = await fetchMessages(convId, { afterId: newest })
+        if (this.currentId !== convId) return
+        this.currentMessages = dedupeMessages([...this.currentMessages, ...data.messages])
+        this.hasMoreBefore = !!data.next_before_id
+        this.hasMoreAfter = !!data.next_after_id
+      } finally {
+        this.loadingMore = false
+      }
+    },
+
+    /** 定位消息：一次 SQL 拿目标 + 前后 ctx 条上下文，替换当前消息列表。
+     *  返回 { messages, targetIndex }；调用方（ChatPanel.onHistoryLocate）负责硬跳 + 高亮。 */
+    async locateConversationMessage(conversationId, messageId, ctx = 30) {
+      const seq = ++msgListSeq
+      const tApi = performance.now()
+      const data = await locateMessage(conversationId, messageId, ctx)
+      if (seq !== msgListSeq) throw new Error('定位请求已过期')
+      if (this.currentId !== conversationId) {
+        // 如果当前不在目标会话，先切换
+        await this.selectConversation(conversationId)
+      }
+      const apiMs = performance.now() - tApi
+      this.currentMessages = dedupeMessages(data.messages)
+      this.hasMoreBefore = !!data.next_before_id
+      this.hasMoreAfter = !!data.next_after_id
+      console.info(
+        `[chat] locateMessage#${conversationId} 接口=${apiMs.toFixed(0)}ms n=${data.messages.length} targetIndex=${data.target_index}`
+      )
+      return { targetIndex: data.target_index, messages: this.currentMessages }
     },
 
     /** 发送成功后的公共收尾：乐观上屏（等待期间切走会话不追加）+ 会话摘要更新置顶。 */

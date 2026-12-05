@@ -4,7 +4,8 @@
  * （无骨架屏），随后由调用方后台静默刷新纠正。仅前端内存，关页即清。
  *
  * - key 带 openid 前缀：多设备切换互不串窗；
- * - Map 写入前先删再放，天然按"最近使用"排序，超限淘汰最早一条。
+ * - Map 写入前先删再放，天然按"最近使用"排序，超限淘汰最早一条；
+ * - hasMoreBefore/hasMoreAfter 双向游标；旧缓存只有 hasMore 时兜底兼容。
  */
 
 const CACHE_LIMIT = 20
@@ -15,13 +16,20 @@ function cacheKey(openid, id) {
 }
 
 export function convCacheGet(openid, id) {
-  return cache.get(cacheKey(openid, id)) || null
+  const entry = cache.get(cacheKey(openid, id))
+  if (!entry) return null
+  // 旧缓存只有 hasMore（单向前翻），兜底兼容
+  return {
+    messages: entry.messages,
+    hasMoreBefore: entry.hasMoreBefore ?? entry.hasMore ?? false,
+    hasMoreAfter: entry.hasMoreAfter ?? false,
+  }
 }
 
-export function convCachePut(openid, id, messages, hasMore) {
+export function convCachePut(openid, id, messages, hasMoreBefore, hasMoreAfter = false) {
   const key = cacheKey(openid, id)
   cache.delete(key) // 先删再放：命中顺序刷新，Map 即 LRU
-  cache.set(key, { messages, hasMore })
+  cache.set(key, { messages, hasMoreBefore, hasMoreAfter })
   if (cache.size > CACHE_LIMIT) {
     cache.delete(cache.keys().next().value)
   }

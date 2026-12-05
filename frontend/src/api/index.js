@@ -130,11 +130,27 @@ export const updateConversation = (convId, payload) =>
 export const markConversationRead = (convId) =>
   updateConversation(convId, { read: true })
 
-export const fetchMessages = (convId, beforeId) =>
-  http.get(`/conversations/${convId}/messages`, {
-    params: beforeId ? { before_id: beforeId } : {},
+export const fetchMessages = (convId, cursor, direction = 'before') => {
+  // 兼容旧签名：cursor 是 before_id 时 direction 默认 'before'
+  // 新签名：cursor = { beforeId? } 或 { afterId? }
+  let params = {}
+  if (typeof cursor === 'object' && cursor !== null) {
+    if (cursor.afterId) params.after_id = cursor.afterId
+    if (cursor.beforeId) params.before_id = cursor.beforeId
+  } else if (cursor) {
+    // 旧签名保持向后兼容：before_id
+    params.before_id = cursor
+    if (direction === 'after') params = { after_id: cursor }
+  }
+  return http.get(`/conversations/${convId}/messages`, {
+    params,
     timeout: 30000, // 消息拉取可能含多图/附件，比默认 10s 放宽
   })
+}
+
+/** 定位消息：一次 SQL 拿目标 + 前后 ctx 条上下文（替代前端循环翻页）。 */
+export const locateMessage = (convId, msgId, ctx = 30) =>
+  http.get(`/conversations/${convId}/locate/${msgId}`, { params: { ctx } })
 
 /** 群成员名册：@提及选择器数据源（附全拼/首字母，前端本地过滤）。 */
 export const fetchConversationMembers = (convId) =>
