@@ -85,6 +85,9 @@ def upgrade_existing_schema():
     # 2026-12-05 已读消息定位：Conversation 记录最后一次已读时间，
     # 前端用它算出"第一条未读消息"的位置并自动滚动
     _try_alter("ALTER TABLE conversation ADD COLUMN last_read_at DATETIME NULL")
+    # 2026-12-05 with_media_id 全表扫描根因：引用图片需要 new_msg_id → 库内 message.id，
+    # 无索引导致 O(N) 扫描；加复合索引后 O(1) 定位（msg_json 慢段中 wm_total_ms 显著下降）
+    _try_alter("ALTER TABLE message ADD INDEX idx_message_new_msg (new_msg_id, deleted_at)")
 
 
 def _backfill_remark_config():

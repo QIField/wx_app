@@ -278,7 +278,20 @@ export const useChatStore = defineStore('chat', {
           const total = performance.now() - this._perfT0
           this._perfT0 = null
           await nextTick()
-          console.info(`[perf] 打开会话#${id}: 接口=${apiMs.toFixed(0)}ms 合计=${total.toFixed(0)}ms 消息数=${data.messages.length}`)
+          const p = data._perf || {}
+          console.info(
+            `[perf] 打开会话#${id} 合计=${total.toFixed(0)}ms 接口=${apiMs.toFixed(0)}ms`,
+            p.n != null ? `消息数=${p.n}` : '',
+            `\n  后端分段: db=${p.db_total_ms?.toFixed(0) ?? '-'}ms ` +
+            `anchor=${p.anchor_ms?.toFixed(0) ?? '-'}ms ` +
+            `query=${p.query_ms?.toFixed(0) ?? '-'}ms ` +
+            `sender_map=${p.sender_map_ms?.toFixed(0) ?? '-'}ms ` +
+            `conv=${p.conv_json_ms?.toFixed(0) ?? '-'}ms` +
+            `(contact=${p.conv_contact_ms?.toFixed(0) ?? '-'} pinyin=${p.conv_pinyin_ms?.toFixed(0) ?? '-'}) ` +
+            `msg=${p.msg_json_ms?.toFixed(0) ?? '-'}ms` +
+            `(sv=${p.m_sender_view_ms?.toFixed(0) ?? '-'} wm=${p.m_with_media_id_ms?.toFixed(0) ?? '-'}) ` +
+            `后端总=${p.total_ms?.toFixed(0) ?? '-'}ms`
+          )
         }
       } catch (e) {
         if (seq === msgListSeq && this.currentId === id) {
