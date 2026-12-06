@@ -82,12 +82,21 @@ const pj = computed(() => p.value.price_json || {})
 const car = computed(() => pj.value.car || null)
 const pricing = computed(() => pj.value.pricing || { items: [] })
 
-/** 3 态分类：error 技术错误 / warn 无产品需转人工 / normal 正常 */
+/** 4 态分类：
+ *  processing — status=0(pending) 且 price_json 还没 pricing 块 → 等待后端算报价
+ *  error — price_json.error 技术异常
+ *  warn — 算完了但 pricing.items 为空（无匹配产品需转人工）
+ *  normal — 正常报价（pricing.items 有内容）
+ */
 const tpl = computed(() => {
   if (pj.value.error) return 'error'
+  // price_json 完全没 pricing 块 且 状态还是 pending(0) → 还在等后端算价
+  // 注意：status=1(review) 的询价本来就可能没有 price_json（分流阶段直接判为待人工）
+  if (!('pricing' in pj.value) && p.value.status === 0) return 'processing'
   if (!pricing.value.items?.length) return 'warn'
   return 'normal'
 })
+const isProcessing = computed(() => tpl.value === 'processing')
 const isError = computed(() => tpl.value === 'error')
 const isWarn = computed(() => tpl.value === 'warn')
 
@@ -169,6 +178,7 @@ const quoteText = computed(() => pricing.value.text || '')
 /* ============= 操作 ============= */
 function toggle(e) {
   if (e.target.closest('.qc-btn')) return
+  if (isProcessing.value) return  // 处理中无内容可展开
   expanded.value = !expanded.value
 }
 function copyText(text, okLabel) {
@@ -202,7 +212,7 @@ function openDetail() { emit('open-detail', p.value.id) }
 </script>
 
 <template>
-  <li class="qc" :class="{ expanded, error: isError || isWarn }" @click="toggle">
+  <li class="qc" :class="{ expanded, error: isError || isWarn, processing: isProcessing }" @click="toggle">
 
     <!-- ====== grid 第一行：header + sub ====== -->
     <div class="qc-main">
@@ -227,8 +237,13 @@ function openDetail() { emit('open-detail', p.value.id) }
         </span>
       </div>
 
-      <!-- 次行：配件简述 / 警告 / 错误 -->
-      <div class="qc-sub" v-if="tpl === 'normal'">
+      <!-- 次行：加载中 / 配件简述 / 警告 / 错误 -->
+      <div class="qc-sub" v-if="tpl === 'processing'">
+        <span class="qc-sub-text processing">
+          <span class="qc-spinner"></span>正在查询报价…
+        </span>
+      </div>
+      <div class="qc-sub" v-else-if="tpl === 'normal'">
         <span class="qc-sub-text">{{ itemsSummary }}</span>
         <span class="qc-sub-count" v-if="itemCount > 1">{{ itemCount }} 项</span>
       </div>
@@ -327,7 +342,7 @@ function openDetail() { emit('open-detail', p.value.id) }
 .qc:hover { background: #FAFBFD; }
 
 /* 左竖条：一条永恒浅灰线。
-   - 始终存在，颜色稳定（error/warn 态用警示红）
+   - 始终存在，颜色稳定（error/warn → 警示红；processing → 淡蓝；其余 → 浅灰）
    - top:0; bottom:0 → 自动占满整个 .qc 高度（header + body）
    - 展开/收起由 JS 控制 height 过渡，竖条自然跟随高度变化
    - 取消 expanded / hover 颜色切换 → 视觉零"跳"感 */
@@ -338,6 +353,7 @@ function openDetail() { emit('open-detail', p.value.id) }
   transition: background 0.2s;
 }
 .qc.error::before { background: #DC2626; }
+.qc.processing::before { background: #60A5FA; }
 
 /* ============ 收起 Header ============ */
 .qc-main { position: relative; z-index: 1; }
@@ -417,6 +433,19 @@ function openDetail() { emit('open-detail', p.value.id) }
 .qc-sub-text.is-empty { color: #CBD5E1; font-style: italic; }
 .qc-sub-text.err { color: #DC2626; font-weight: 500; }
 .qc-sub-text.warn { color: #DC2626; font-weight: 500; }
+.qc-sub-text.processing {
+  color: #3B82F6; font-weight: 500;
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.qc-spinner {
+  width: 10px; height: 10px;
+  border: 1.5px solid #BFDBFE;
+  border-top-color: #3B82F6;
+  border-radius: 50%;
+  animation: qc-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes qc-spin { to { transform: rotate(360deg); } }
 .qc-sub-count {
   font-size: 10px; font-weight: 600;
   color: #3370FF; background: #EAF0FB;
