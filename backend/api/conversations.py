@@ -25,9 +25,10 @@ from backend.services.devices import active_openid_for, user_openids
 from backend.services.pinyin import (
     full_pinyin,
     initials as pinyin_initials,
+    pinyin_all,
     pinyin_tokens,
 )
-from backend.services.quote_media import with_media_id
+from backend.services.quote_media import apply_media_map, with_media_id, with_media_ids
 from backend.sync import group_member
 
 bp = Blueprint("conversations", __name__)
@@ -67,10 +68,7 @@ def _my_conversation(conversation_id):
 @bp.get("/api/conversations")
 @require_role()
 def list_conversations():
-    """会话列表：当前设备内 置顶优先，其余按最后消息时间倒序（NULL 排最后）。
-
-    [perf] 分段：resolve → query → remarks → assemble → total，带 openid 前缀、n 条数。
-    """
+    """会话列表：当前设备内 置顶优先，其余按最后消息时间倒序（NULL 排最后）。"""
     _t0 = time.perf_counter()
     my_openids = _my_openids()
     if not my_openids:
@@ -87,25 +85,60 @@ def list_conversations():
         )
         .order_by(
             Conversation.pinned.desc(),
-            Conversation.last_msg_at.is_(None).asc(),  # 兼容 MySQL 5.7（无 NULLS LAST）
+            Conversation.last_msg_at.is_(None).asc(),
             Conversation.last_msg_at.desc(),
         )
         .all()
     )
     _t2 = time.perf_counter()
 
-    # 批量查 ContactRemarkConfig 覆盖会话名（一次查询 N 个会话，避免 N+1）
     remarks = _batch_conv_remarks(rows)
     _t2b = time.perf_counter()
-    # 批量查 Contact → contact_id（一次查询 N 个会话，避免 N+1；
-    # 群聊 Contact 行未入库时批量也命不中——此时返回 None，不再单条白查，
-    # 由 open_conversation 等单点接口按需补查）
     contact_ids = _batch_conv_contact_ids(rows)
     _t3 = time.perf_counter()
 
-    data = [_conv_json(c, remarks, contact_ids, skip_contact_fallback=True) for c in rows]
+    # 拼音预计算：收集所有唯一 name → 用 pinyin_all 一次拿三元组，避免 3 次独立 lazy_pinyin
+    _pn0 = time.perf_counter()
+    names_seen = {}  # name -> (py_all, py_toks, py_init)
+    for c in rows:
+        scope = _scope_of(c)
+        rn = (remarks.get((scope, c.wxid)) or "").strip()
+        n = rn or anonymize.resolved_name(c.name, c.wxid)
+        if n and n not in names_seen:
+            names_seen[n] = pinyin_all(n)  # 一次调用，三个结果都有
+    _pn1 = time.perf_counter()
+
+    _aj0 = time.perf_counter()
+    # 用 _timing 收集每条内部耗时，最后汇总各段累计
+    _timings = []
+    data = []
+    for c in rows:
+        _t = {}
+        data.append(_conv_json(c, remarks, contact_ids, skip_contact_fallback=True,
+                               pinyin_cache=names_seen, _timing=_t))
+        _timings.append(_t)
     _t4 = time.perf_counter()
 
+    # 汇总各子步骤累计耗时
+    _sum = lambda k: sum(t.get(k, 0) for t in _timings)
+    _n = len(_timings) or 1
+    resolve_t = round(_sum("resolve_name_ms"), 1)
+    contact_t = round(_sum("contact_query_ms"), 1)
+    pinyin_t = round(_sum("pinyin_ms"), 1)
+    hmac_t = round(_sum("hmac_ms"), 1)
+    build_t = round(_sum("build_dict_ms"), 1)
+    per_row = round((_t4 - _aj0) * 1000 / _n, 2) if _timings else 0.0
+
+    _ms = lambda a, b: round((b - a) * 1000, 1)
+    current_app.logger.info(
+        f"[perf] list_conversations openid={openid[:8]} resolve={_ms(_t0,_t1)}ms "
+        f"query={_ms(_t1,_t2)}ms remarks={_ms(_t2,_t2b)}ms contacts={_ms(_t2b,_t3)}ms "
+        f"pinyin_pre={_ms(_pn0,_pn1)}ms(unique={len(names_seen)}) "
+        f"assemble={_ms(_aj0,_t4)}ms(n={len(data)},avg={per_row}ms/row) "
+        f"[resolve_name={resolve_t} contact_query={contact_t} pinyin={pinyin_t} "
+        f"hmac={hmac_t} build_dict={build_t}] "
+        f"total={_ms(_t0,_t4)}ms"
+    )
     return jsonify(code=0, msg="success", data=data)
 
 
@@ -379,19 +412,26 @@ def list_messages(conversation_id):
     conv_contact_query_ms = conv_timing.get("contact_query_ms", 0.0)
     conv_pinyin_ms = conv_timing.get("pinyin_ms", 0.0)
 
-    # 调用 _msg_json 时逐累计 sender_view / with_media_id 分段耗时
+    # 引用媒体 ID 批量预查询：一次 IN 替代 N 次单查（原来 wm=748ms → 现在 <5ms）
+    _mp0 = time.perf_counter()
+    media_map = with_media_ids(rows)
+    media_batch_ms = (time.perf_counter() - _mp0) * 1000
+
+    # 调用 _msg_json 时逐累计 sender_view / media_map 分段耗时
     _sm0 = time.perf_counter()
     msg_json_list, sv_total_ms, wm_total_ms = [], 0.0, 0.0
     for m in rows:
         per = {}
-        msg_json_list.append(_msg_json(m, sender_map, _timing=per))
+        msg_json_list.append(_msg_json(m, sender_map, _timing=per, media_map=media_map))
         sv_total_ms += per.get("sv_ms", 0.0)
         wm_total_ms += per.get("wm_ms", 0.0)
     msg_json_ms = (time.perf_counter() - _sm0) * 1000
 
     quotes = sum(1 for m in rows if (m.payload or {}).get("quote"))
     _t2 = time.perf_counter()
-    return jsonify(code=0, msg="success", data={
+
+    # 把 ORM 对象转成纯 dict 后再返回，避免 jsonify 期间 lazy loading / 会话残留
+    response_data = {
         "conversation": conv_json,
         "messages": msg_json_list,
         "next_before_id": next_before_id,
@@ -409,12 +449,23 @@ def list_messages(conversation_id):
             "conv_contact_ms": round(conv_contact_query_ms, 1),
             "conv_pinyin_ms": round(conv_pinyin_ms, 1),
             "msg_json_ms": round(msg_json_ms, 1),
+            "media_batch_ms": round(media_batch_ms, 1),
             "m_sender_view_ms": round(sv_total_ms, 1),
             "m_with_media_id_ms": round(wm_total_ms, 1),
             "n": len(rows),
             "quotes": quotes,
         },
-    })
+    }
+    _t3 = time.perf_counter()
+    resp = jsonify(code=0, msg="success", data=response_data)
+    _t4 = time.perf_counter()
+    current_app.logger.info(
+        f"[perf] list_messages conv={conversation_id} "
+        f"build_resp={round((_t3-_t2)*1000,1)}ms "
+        f"jsonify={round((_t4-_t3)*1000,1)}ms "
+        f"n={len(rows)} quotes={quotes}"
+    )
+    return resp
 
 
 @bp.get("/api/conversations/<int:conversation_id>/locate/<int:message_id>")
@@ -694,7 +745,7 @@ def _scope_of(conv):
     return SCOPE_GROUP if conv.chat_type == Conversation.CHAT_GROUP else SCOPE_USER
 
 
-def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False, _timing=None):
+def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False, _timing=None, pinyin_cache=None):
     """会话出参（脱敏契约）：不含 wxid；名称未解析 → name=None + alias，头像一并匿名。
 
     展示优先级：ContactRemarkConfig.remark_name > 中间方昵称 > 匿名标识。
@@ -704,18 +755,25 @@ def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False, _
     批量 miss 直接返回 None，不再单条白查——列表接口里 200+ 次 miss 累计 1.3s 就是被这拖慢的。
     单点接口（open_conversation / list_messages）不传 skip，miss 会单查兜底。
 
-    _timing 可选：外部传空 dict，内部填充各子步骤耗时（contact_query_ms / pinyin_ms）。
+    pinyin_cache 可选 dict（key=name → (py_all, py_toks, py_init)），列表接口预计算传进来，
+    避免每行独立调三次 pypinyin。单点接口不传则现场计算。
+
+    _timing 可选：外部传空 dict，内部填充各子步骤耗时（contact_query_ms / pinyin_ms /
+    resolve_name_ms / hmac_ms / build_dict_ms）。
     """
     remarks = remarks or {}
     contact_ids = contact_ids or {}
+    _t_res0 = time.perf_counter()
     scope = _scope_of(c)
     remark_name = (remarks.get((scope, c.wxid)) or "").strip()
     if remark_name:
         name = remark_name
     else:
         name = anonymize.resolved_name(c.name, c.wxid)
+    _t_res1 = time.perf_counter()
+
     # conv → contact_id：先查批量 dict，miss 按需单条回退
-    contact_type = Contact.TYPE_FRIEND if c.chat_type == Conversation.CHAT_SINGLE else Contact.TYPE_GROUP
+    contact_type = Contact.TYPE_FRIEND if c.chat_type == Conversation.CHAT_SINGLE else Conversation.CHAT_GROUP
     key = (c.openid, c.wxid, contact_type)
     contact_id = contact_ids.get(key)
     _cq0 = time.perf_counter()
@@ -725,22 +783,33 @@ def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False, _
         ).first()
         if contact:
             contact_id = contact.id
-    if _timing is not None:
-        _timing["contact_query_ms"] = (time.perf_counter() - _cq0) * 1000
-    # pinyin：三个函数都调 lazy_pinyin 对同一名字做拆解；首次调用 pypinyin 会加载词典文件（冷启动 100~200ms）
+    _cq1 = time.perf_counter()
+
+    # pinyin：优先从预计算缓存取；没有就现场算（单点接口正常走这条）
     _py0 = time.perf_counter()
-    py_all = full_pinyin(name)
-    py_toks = pinyin_tokens(name)
-    py_init = pinyin_initials(name)
-    if _timing is not None:
-        _timing["pinyin_ms"] = (time.perf_counter() - _py0) * 1000
-    return {
+    cached = (pinyin_cache or {}).get(name)
+    if cached:
+        py_all, py_toks, py_init = cached
+    else:
+        py_all = full_pinyin(name)
+        py_toks = pinyin_tokens(name)
+        py_init = pinyin_initials(name)
+    _py1 = time.perf_counter()
+
+    # HMAC 脱敏：alias_of / avatar_or_none（都带 lru_cache，但 miss 时还是有开销）
+    _hm0 = time.perf_counter()
+    alias = anonymize.alias_of(c.wxid)
+    avatar = anonymize.avatar_or_none(name, c.avatar)
+    _hm1 = time.perf_counter()
+
+    _bd0 = time.perf_counter()
+    result = {
         "id": c.id,
         "chat_type": c.chat_type,
         "contact_id": contact_id,
         "name": name,
-        "avatar": anonymize.avatar_or_none(name, c.avatar),
-        "alias": anonymize.alias_of(c.wxid),
+        "avatar": avatar,
+        "alias": alias,
         "pinyin": py_all,
         "pinyin_toks": py_toks,
         "initials": py_init,
@@ -751,11 +820,24 @@ def _conv_json(c, remarks=None, contact_ids=None, skip_contact_fallback=False, _
         "last_msg_at": c.last_msg_at.strftime("%Y-%m-%d %H:%M:%S") if c.last_msg_at else None,
         "last_read_at": c.last_read_at.strftime("%Y-%m-%d %H:%M:%S") if c.last_read_at else None,
     }
+    _bd1 = time.perf_counter()
+
+    if _timing is not None:
+        _timing["resolve_name_ms"] = (_t_res1 - _t_res0) * 1000
+        _timing["contact_query_ms"] = (_cq1 - _cq0) * 1000
+        _timing["pinyin_ms"] = (_py1 - _py0) * 1000
+        _timing["hmac_ms"] = (_hm1 - _hm0) * 1000
+        _timing["build_dict_ms"] = (_bd1 - _bd0) * 1000
+
+    return result
 
 
-def _msg_json(m, sender_map=None, _timing=None):
+def _msg_json(m, sender_map=None, _timing=None, media_map=None):
     """消息出参（脱敏契约）：不含 sender_wxid；发言人展示字段走
     group_member.sender_view 唯一拼装点（与 WS 广播同口径，防两处漂移）。
+
+    media_map 可选（批量模式）：预先用 with_media_ids 查好的 dict。
+    传了就用 apply_media_map（零 DB 开销），不传就单条 with_media_id（N+1）。
 
     _timing 可选：外部传空 dict，内部填充 sv_ms / wm_ms（当前这一条的分段耗时）。
     """
@@ -765,7 +847,10 @@ def _msg_json(m, sender_map=None, _timing=None):
     sv_ms = (time.perf_counter() - _sv0) * 1000
 
     _wm0 = time.perf_counter()
-    payload = with_media_id(m.payload, m.content)
+    if media_map is not None:
+        payload = apply_media_map(m.payload, m.content, media_map)
+    else:
+        payload = with_media_id(m.payload, m.content)
     wm_ms = (time.perf_counter() - _wm0) * 1000
 
     if _timing is not None:

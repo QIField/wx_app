@@ -58,11 +58,20 @@ function openLauncher() {
 }
 
 onMounted(async () => {
+  const t0 = performance.now()
   chat.operatorName = props.me.name // 本地气泡直接显示操作人
+
+  const tDev = performance.now()
   await chat.loadDevices(true)      // 默认进第一个绑定的聊天账号
+  console.info(`[perf] 工作台启动 — loadDevices=${(performance.now() - tDev).toFixed(0)}ms`)
+
+  const tConv = performance.now()
   await chat.loadConversations()
+  console.info(`[perf] 工作台启动 — loadConversations=${(performance.now() - tConv).toFixed(0)}ms  (${chat.conversations.length} 条)`)
+
   chat.connect()
   chat.startDevicePolling()         // 顶栏卡片轮询重拉：展示后端在线状态回写结果
+  console.info(`[perf] 工作台启动 — 合计=${(performance.now() - t0).toFixed(0)}ms  openid=${chat.activeOpenid?.slice(0, 8) || '-'}`)
 })
 onUnmounted(() => chat.stopDevicePolling())
 

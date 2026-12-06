@@ -11,6 +11,10 @@ price_json 为阶段 4 回写的报价卡（契约 A r 结构 + pricing 块）�
 权限口径与工作台一致：只能看/操作自己绑定设备会话的询价（Conversation.openid ∈ 绑定设备）。
 """
 from flask import Blueprint, g, jsonify, request
+import time
+from bisect import bisect_left
+from collections import defaultdict
+from datetime import timedelta as _td
 
 from backend import qq_client
 from backend.config import SEND_ENABLED
@@ -22,6 +26,7 @@ from backend.services.auth import require_role
 from backend.services.devices import user_openids
 from backend.services.quote_dispatch import notify_inquiry
 from backend.services.quote_pricing import rebuild_quote_text, rebuild_quote_text_with_override, _quote_text
+from sqlalchemy import func as _f
 
 bp = Blueprint("quote_inquiry", __name__)
 
@@ -35,11 +40,11 @@ def list_inquiries():
     """询价列表：?status=0-4 过滤状态，?conversation_id= 定位会话，
     ?openid= 精确限定设备（多设备场景下前端传 chat.activeOpenid），id 倒序分页。
     openid 未传时 fallback 账号绑定的所有设备（向后兼容）。"""
+    _t0 = time.perf_counter()
     all_openids = user_openids(g.current_user.id)
     if not all_openids:
         return jsonify(code=0, msg="success", data={"total": 0, "page": 1, "limit": 0, "list": []})
 
-    # 精确 openid（指定了就只查这台设备，没传就查账号绑定的全部）
     exact_openid = (request.args.get("openid") or "").strip()
     if exact_openid:
         if exact_openid not in all_openids:
@@ -74,16 +79,60 @@ def list_inquiries():
 
     page = max(1, request.args.get("page", 1, type=int))
     limit = max(1, min(request.args.get("limit", DEFAULT_LIMIT, type=int), MAX_LIMIT))
-    total = query.count()
+
+    _tq0 = time.perf_counter()
+    # total 仅列表翻页场景有用，工作台 feed 根本不读；去掉 count() 省一次全表扫描
+    total = None
     rows = (
         query.order_by(QuoteInquiry.id.desc())
         .offset((page - 1) * limit)
         .limit(limit)
         .all()
     )
+    _tq1 = time.perf_counter()
+
+    # daily_seq 批量预计算：按日期分组（通常 5~10 天），每天查一次全量 id 列表，bisect 定位序号。
+    # 兼容 MySQL 5.7（无窗口函数），且只查 id 列走索引覆盖，比 200 条独立 COUNT SQL 快一个量级。
+    _ds0 = time.perf_counter()
+    daily_seq_map = {}  # row.id -> daily_seq
+    if rows:
+        # 按日分组
+        day_groups = defaultdict(list)  # (day_start, day_end) -> [row, ...]
+        for row, conv in rows:
+            if row.created_at:
+                ds = row.created_at.replace(hour=0, minute=0, second=0, microsecond=0)
+                de = ds + _td(days=1)
+                day_groups[(ds, de)].append(row)
+
+        # 每组：查全量 id（升序），bisect 定位每个返回行的序号
+        for (day_start, day_end), day_rows in day_groups.items():
+            all_day_ids = db.session.query(QuoteInquiry.id).filter(
+                QuoteInquiry.deleted_at.is_(None),
+                QuoteInquiry.created_at >= day_start,
+                QuoteInquiry.created_at < day_end,
+            ).order_by(QuoteInquiry.id.asc()).all()
+            all_day_ids = [r[0] for r in all_day_ids]  # list[int]
+            for r in day_rows:
+                # bisect_left 返回 r.id 在全量列表中的插入位置 = 序号（从 0 起）
+                idx = bisect_left(all_day_ids, r.id)
+                daily_seq_map[r.id] = idx + 1  # daily_seq 从 1 起
+    _ds1 = time.perf_counter()
+
+    _aj0 = time.perf_counter()
+    list_data = [_inquiry_json(row, conv, daily_seq=daily_seq_map.get(row.id)) for row, conv in rows]
+    _taj = time.perf_counter()
+
+    _ms = lambda a, b: round((b - a) * 1000, 1)
+    from flask import current_app
+    current_app.logger.info(
+        f"[perf] list_inquiries openid={exact_openid[:8] if exact_openid else '-'} "
+        f"count+query={_ms(_t0,_tq1)}ms(rows={len(rows)},total={total}) "
+        f"daily_seq_batch={_ms(_ds0,_ds1)}ms "
+        f"assemble={_ms(_aj0,_taj)}ms n={len(list_data)} total={_ms(_t0,_taj)}ms"
+    )
     return jsonify(code=0, msg="success", data={
         "total": total, "page": page, "limit": limit,
-        "list": [_inquiry_json(row, conv) for row, conv in rows],
+        "list": list_data,
     })
 
 
@@ -354,22 +403,28 @@ def ignore_inquiry(inquiry_id):
     return jsonify(code=0, msg="success", data=_inquiry_payload(row))
 
 
-def _inquiry_json(row, conv):
-    """询价行出参：会话名走脱敏（与工作台一致），wxid 绝不外带。"""
+def _inquiry_json(row, conv, daily_seq=None):
+    """询价行出参：会话名走脱敏（与工作台一致），wxid 绝不外带。
+
+    daily_seq 可选：列表接口批量预计算传入，单点接口不传则现场跑 COUNT SQL。
+    """
     name = anonymize.resolved_name(conv.name, conv.wxid)
 
-    # 当天序号：同 created_at 日期、id <= 当前行、未删除的条数
-    daily_seq = row.id
-    if row.created_at:
-        try:
-            from sqlalchemy import func
-            daily_seq = db.session.query(func.count(QuoteInquiry.id)).filter(
-                QuoteInquiry.deleted_at.is_(None),
-                func.date(QuoteInquiry.created_at) == func.date(row.created_at),
-                QuoteInquiry.id <= row.id,
-            ).scalar() or row.id
-        except Exception:
-            daily_seq = row.id
+    # 当天序号：优先用批量预计算；没有就单条 COUNT（单点接口走这里）
+    if daily_seq is None:
+        daily_seq = row.id
+        if row.created_at:
+            try:
+                day_start = row.created_at.replace(hour=0, minute=0, second=0, microsecond=0)
+                day_end = day_start + _td(days=1)
+                daily_seq = db.session.query(_f.count(QuoteInquiry.id)).filter(
+                    QuoteInquiry.deleted_at.is_(None),
+                    QuoteInquiry.created_at >= day_start,
+                    QuoteInquiry.created_at < day_end,
+                    QuoteInquiry.id <= row.id,
+                ).scalar() or row.id
+            except Exception:
+                daily_seq = row.id
 
     return {
         "id": row.id,

@@ -77,11 +77,14 @@ async function saveConfig(payload) {
 
 /* ---------- 拉取 + 轮询 + WS ---------- */
 async function fetchRows(silent = false) {
+  if (!chat.activeOpenid) return  // 防御：watch 理论上只在有真实值时触发
   if (!silent) loading.value = true
+  const t0 = performance.now()
   try {
     const res = await fetchQuoteInquiries({ limit: FETCH_LIMIT, openid: chat.activeOpenid })
     rows.value = res?.list || []
     loaded.value = true
+    console.info(`[perf] 询价列表 — ${silent ? '静默刷新' : '首次加载'}=${(performance.now() - t0).toFixed(0)}ms  n=${rows.value.length}  openid=${chat.activeOpenid?.slice(0, 8) || '-'}`)
   } catch { /* 不打断 */ }
   finally { loading.value = false }
 }
@@ -102,16 +105,18 @@ function stopPolling() {
   if (sub) { sub.stop(); sub = null }
 }
 onActivated(() => {
-  if (!loaded.value) { fetchRows(); loadConfig() }
+  // 数据加载交给 watch(activeOpenid) — loadDevices 设置好设备时必然触发，保证有正确 openid
+  // onActivated 只负责启动轮询和 WS
   startPolling()
 })
 onDeactivated(stopPolling)
 onBeforeUnmount(stopPolling)
 
 /* ---------- 设备切换联动：activeOpenid 变了 → 清缓存、重拉询价列表 + 配置 ---------- */
-watch(() => chat.activeOpenid, () => {
-  rows.value = []       // 清空旧设备缓存，避免串数据
-  loaded.value = false  // 重置首次加载标记（让 onActivated 也能走 fetch）
+watch(() => chat.activeOpenid, (openid) => {
+  if (!openid) return  // 初始空值（onActivated 先于 loadDevices 执行）跳过
+  rows.value = []
+  loaded.value = false
   fetchRows()
   loadConfig()
 })

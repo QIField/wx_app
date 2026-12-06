@@ -50,4 +50,8 @@ class Message(db.Model, SoftDeleteMixin):
     __table_args__ = (
         db.Index("idx_conv_time", "conversation_id", "create_time"),
         db.Index("idx_middle_msg", "middle_msg_id"),
+        # 消息列表接口：WHERE conversation_id=? AND deleted_at IS NULL ORDER BY create_time DESC LIMIT 50
+        db.Index("idx_msg_conv_del_time", "conversation_id", "deleted_at", "create_time"),
+        # 引用消息批量查询：WHERE new_msg_id IN (...) AND deleted_at IS NULL
+        db.Index("idx_msg_new_del", "new_msg_id", "deleted_at"),
     )

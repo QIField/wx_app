@@ -52,4 +52,8 @@ class QuoteInquiry(db.Model, SoftDeleteMixin):
     __table_args__ = (
         db.Index("idx_inquiry_conv", "conversation_id", "status"),
         db.Index("idx_inquiry_msg", "message_id"),
+        # 列表接口：WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 200
+        db.Index("idx_inquiry_del_id", "deleted_at", "id"),
+        # daily_seq 批量查询：WHERE deleted_at IS NULL AND created_at BETWEEN ...
+        db.Index("idx_inquiry_del_created", "deleted_at", "created_at"),
     )

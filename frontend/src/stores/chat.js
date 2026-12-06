@@ -269,19 +269,25 @@ export const useChatStore = defineStore('chat', {
         const data = await fetchMessages(id)
         const apiMs = performance.now() - tApi
         if (seq !== msgListSeq || this.currentId !== id) return
+        const tSet = performance.now()
         this.currentMessages = dedupeMessages(data.messages)
         this.hasMoreBefore = !!data.next_before_id
         this.hasMoreAfter = !!data.next_after_id
         convCachePut(this.activeOpenid, id, this.currentMessages, this.hasMoreBefore, this.hasMoreAfter)
         prewarmThumbs(data.messages)
+        const tAfterSet = performance.now()
         if (this._perfT0 != null) {
           const total = performance.now() - this._perfT0
           this._perfT0 = null
+          const tNT = performance.now()
           await nextTick()
+          const ntMs = performance.now() - tNT
           const p = data._perf || {}
           console.info(
             `[perf] 打开会话#${id} 合计=${total.toFixed(0)}ms 接口=${apiMs.toFixed(0)}ms`,
             p.n != null ? `消息数=${p.n}` : '',
+            `\n  前端分段: set_state=${(tAfterSet-tSet).toFixed(0)}ms ` +
+            `nextTick=${ntMs.toFixed(0)}ms ` +
             `\n  后端分段: db=${p.db_total_ms?.toFixed(0) ?? '-'}ms ` +
             `anchor=${p.anchor_ms?.toFixed(0) ?? '-'}ms ` +
             `query=${p.query_ms?.toFixed(0) ?? '-'}ms ` +

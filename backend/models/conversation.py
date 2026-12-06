@@ -34,4 +34,6 @@ class Conversation(db.Model, SoftDeleteMixin):
     __table_args__ = (
         db.UniqueConstraint("openid", "wxid", name="uk_openid_wxid"),
         db.Index("idx_last_msg_at", "last_msg_at"),
+        # 列表接口复合索引：WHERE openid=? AND deleted_at IS NULL + ORDER BY pinned DESC, last_msg_at DESC
+        db.Index("idx_conv_openid_del_pinned_msg", "openid", "deleted_at", "pinned", "last_msg_at"),
     )
