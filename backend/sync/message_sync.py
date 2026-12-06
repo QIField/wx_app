@@ -473,8 +473,9 @@ def _direction_and_sender(item, raw, openid=""):
             staff_set = get_org_staff_wxids(openid)
             if sender_wxid in staff_set:
                 is_self = True
-                # 同事发的 → peer_wxid 也需要反转（自己人发的，peer 就是自己）
-                peer_wxid = to_wxid
+                # 仅覆盖方向：自己人发言 → OUT，避免被 quote analyzer 当客户询价。
+                # peer_wxid 保持前面算好的值（由协议 from/to 决定会话归属），
+                # 不能跟着翻 to_wxid —— 群消息跨设备同步时会被塞进自己的私聊。
         except Exception:
             pass  # 异常兜底：宁可方向误判（入口有互斥协议再拦）
 

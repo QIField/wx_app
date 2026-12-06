@@ -663,9 +663,10 @@ def test_cross_device_staff_message_direction_out(app, monkeypatch):
         ms._SELF_WXID_CACHE.clear()
 
         # 场景 1：B 拉到一条 A 发的群报价消息
+        # 真实协议：群消息 from=群ID，to=当前设备自己wxid，发言人藏在 content 前缀里
         item = make_item(
-            from_wxid="wxid_staff_A",     # A 的 wxid
-            to_wxid="group_xxx@chatroom",  # 群 wxid
+            from_wxid="group_xxx@chatroom",   # 群 wxid（中间方 from 永远是通道来源）
+            to_wxid="wxid_staff_B",           # B 自己的 wxid（中间方 to 永远是当前设备）
             content="wxid_staff_A:\n前减震 价格是 280 元，原厂配件",
             msg_id="m_staff_quote",
             new_msg_id="n_staff_quote",
