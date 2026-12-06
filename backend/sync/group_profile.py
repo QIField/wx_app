@@ -297,7 +297,11 @@ def apply_group_info(conv_id, wxid, info):
         conv.avatar = info["avatar"]
         changed = True
     # memberList 顺带落群成员名册（消息展示靠它解析发言人昵称）
-    if info.get("members") and group_member.save_members(conv.openid, wxid, info["members"]):
+    # 兜底：chatroom_info 对老群不返回 memberList → 从消息表挖 wxid → chatroom_member_detail 补全
+    members = info.get("members") or []
+    if not members:
+        members = group_member.fill_members_via_detail(conv.openid, wxid)
+    if members and group_member.save_members(conv.openid, wxid, members):
         changed = True
     # 中间方群备注 → ContactRemarkConfig (scope=group)
     if upsert_group_remark(wxid, info.get("remark"), conv.openid):

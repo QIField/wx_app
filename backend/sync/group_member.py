@@ -2,6 +2,10 @@
 
 昵称来自 chatroom_info.memberList（群资料收割时顺带落库）；头像该接口不返回，
 对缺额成员批量调 brief_info 补齐（实测对非好友群成员有效）。
+
+兜底（2026-12-06 新增）：部分老群 chatroom_info / chatroom_member_list
+不返回 memberList，GroupMember 永远为空 → 消息发言人退回匿名。
+此时从消息表挖 sender_wxid → chatroom_member_detail 补全昵称+头像+备注。
 """
 from backend.extensions import db
 from backend.models.conversation import Conversation
@@ -13,6 +17,8 @@ from backend.sync.roster import reconcile
 AVATAR_BATCH = 40    # 每轮最多补 40 个成员头像（brief_info 20/次，分两次调用）
 BRIEF_BATCH = 20     # brief_info 单次 wxid 上限（中间方文档约定），补拉按此分批下发
 MAX_AVATAR_FAILS = 5  # 同一成员连续拿不到头像的次数上限，达到后跳过（进程重启清零）
+DETAIL_BATCH = 20    # chatroom_member_detail 单次最多 20 个 wxid（中间方文档约定）
+DETAIL_MEMBER_LIMIT = 50  # 每群兜底最多补 50 个活跃发言人（消息表里 sender_wxid 去重）
 
 # (openid, wxid) -> 连续补拉失败次数（内存即可，参照 group_profile._fail_counts 同款约定）
 _avatar_fails = {}
@@ -65,6 +71,82 @@ def save_members(openid, chatroom_wxid, members):
     return changed or bool(created)
 
 
+def fill_members_via_detail(openid, chatroom_wxid, limit=DETAIL_MEMBER_LIMIT):
+    """chatroom_info 没返回 memberList 时的兜底：
+    消息表挖 sender_wxid → chatroom_member_detail → 返回 members 列表。
+
+    返回格式和 chatroom_info.memberList 解析后一致：
+        [{'wxid', 'nickname', 'avatar', 'member_remark'}, ...]
+    返回空列表表示没挖到 wxid 或接口全部失败。
+
+    触发时机：apply_group_info / refresh_groups_now 里 info 有值但 members 空。
+    """
+    from datetime import timedelta
+
+    from backend.adapter import client
+    from backend.models.message import Message
+    from backend.sync.task_query import (
+        new_task_uuid,
+        pick,
+        query_record,
+        unwrap_result,
+    )
+
+    # 1. 扫消息表挖 sender_wxid（近 30 天，去重，按最新发言倒序取 limit 条）
+    conv = Conversation.query.filter_by(openid=openid, wxid=chatroom_wxid).first()
+    if not conv:
+        return []
+    cutoff = conv.last_msg_at - timedelta(days=30) if conv.last_msg_at else None
+    q = (
+        db.session.query(Message.sender_wxid)
+        .filter_by(conversation_id=conv.id, deleted_at=None)
+        .filter(Message.sender_wxid.isnot(None))
+    )
+    if cutoff is not None:
+        q = q.filter(Message.create_time >= cutoff)
+    # 去重 + 按最新发言倒序
+    wxid_rows = q.distinct(Message.sender_wxid).order_by(Message.create_time.desc()).limit(limit).all()
+    wxids = [row[0] for row in wxid_rows if row[0]]
+    if not wxids:
+        return []
+
+    # 2. 按 DETAIL_BATCH 分批调 chatroom_member_detail
+    members = []
+    for i in range(0, len(wxids), DETAIL_BATCH):
+        chunk = wxids[i:i + DETAIL_BATCH]
+        tu = new_task_uuid()
+        try:
+            client.call(
+                "group_api", "chatroom_member_detail",
+                {"chatroom_id": chatroom_wxid, "member_wxids": ",".join(chunk)},
+                tu, openid=openid or "",
+            )
+            record = query_record("group_api", "get_chatroom_member_detail", tu, openid, retries=3)
+        except Exception:  # noqa: BLE001 单批失败不影响其他批
+            continue
+        if not record:
+            continue
+        data_raw = unwrap_result(record)
+        if not isinstance(data_raw, list):
+            continue
+        for item in data_raw:
+            if not isinstance(item, dict):
+                continue
+            wid = item.get("userName") or item.get("wxid")
+            if not wid:
+                continue
+            nickname = pick(item, ("nickName", "nickname", "displayName"))
+            if not nickname:
+                continue  # 没昵称等于没拿到有效资料，跳过避免污染
+            members.append({
+                "wxid": wid,
+                "nickname": nickname,
+                "member_remark": pick(item, ("remark",)) or None,
+                "avatar": pick(item, ("bigHeadImgUrl", "smallHeadImgUrl")) or None,
+            })
+    return members
+
+
 def sender_map_for(conv, wxids):
     """会话发言人的昵称/头像映射；单聊返回空（发言人即会话对方，走会话头像）。
 
@@ -76,7 +158,13 @@ def sender_map_for(conv, wxids):
 
 
 def sender_profiles(openid, chatroom_wxid, wxids):
-    """批量查群成员资料 → {wxid: {member_remark, nickname, avatar}}；查不到的成员不在结果里。"""
+    """批量查群成员资料 → {wxid: {member_remark, nickname, avatar}}；
+    查不到的成员不在结果里。
+
+    兜底策略（2026-12-06 新增）：chatroom_info 对部分老群不返回 memberList，
+    导致 GroupMember 为空——此时用 Contact 通讯录的 name/avatar 兜底，
+    让发言人至少能显示昵称，不会全部退回 wxid 原文。
+    """
     ids = [w for w in set(wxids or []) if w]
     if not ids:
         return {}
@@ -86,10 +174,31 @@ def sender_profiles(openid, chatroom_wxid, wxids):
         .filter(GroupMember.wxid.in_(ids))
         .all()
     )
-    return {
+    result = {
         r.wxid: {"member_remark": r.member_remark, "nickname": r.nickname, "avatar": r.avatar}
         for r in rows
     }
+    # Contact 兜底：GroupMember 查不到的 wxids → 通讯录里找好友条目补 nickname/avatar
+    miss = [w for w in ids if w not in result]
+    if miss:
+        from backend.models.contact import Contact
+
+        contacts = (
+            Contact.query.filter(
+                Contact.openid == openid,
+                Contact.deleted_at.is_(None),
+                Contact.type == Contact.TYPE_FRIEND,
+                Contact.wxid.in_(miss),
+            )
+            .all()
+        )
+        for c in contacts:
+            result[c.wxid] = {
+                "member_remark": None,
+                "nickname": c.name,
+                "avatar": c.avatar,
+            }
+    return result
 
 
 def display_name_of_profile(profile):
