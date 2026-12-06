@@ -98,6 +98,28 @@ async function load(id) {
   finally { loading.value = false }
 }
 
+/** 判断 item 是否有有效产品数据（后端找不到产品时会把 product_name 设成字面量 "找不到产品"） */
+function hasValidProduct(it) {
+  const p = it?.product
+  if (!p) return false
+  // 后端特殊标记
+  if (p.product_name === '找不到产品') return false
+  // 有真实产品名 或 有产品图 → 有效
+  if ((p.product_name || '').trim() || p.image) return true
+  // child 里有任一品牌有 product_id 或有效价格 → 有效
+  return (p.child || []).some(c =>
+    c.product_id || c.cost_price || c.retail_price || c.store_price
+  )
+}
+
+/** 获取产品显示名：优先 product.product_name，其次 it.part（但 part===oe 时视为无效）；都没有就返回空串（不兜底破折号） */
+function getProductName(it) {
+  const pn = it?.product?.product_name
+  if (pn && pn !== '找不到产品') return pn
+  if (it?.part && it.part !== it?.oe) return it.part
+  return ''
+}
+
 const inquiryId = computed(() => Number(route.params.id) || 0)
 onMounted(() => { if (inquiryId.value) load(inquiryId.value) })
 watch(inquiryId, (v) => { if (v) load(v) })
@@ -414,7 +436,7 @@ function explosionImageUrl(row) {
 
 async function openExplosion(it) {
   if (!it?.oe) { ElMessage.warning('该配件无 OE 号'); return }
-  explosionItem.value = { part: it.part || it.product?.product_name, oe: it.oe }
+  explosionItem.value = { part: getProductName(it), oe: it.oe }
   explosionList.value = []
   explosionError.value = ''
   explosionVisible.value = true
@@ -501,7 +523,7 @@ async function openExplosion(it) {
               <img v-if="it.product?.image" class="sb-img" :src="it.product.image" @click.stop="openPreview(it.product.image, allImages)">
               <div v-else class="sb-img ph">图</div>
               <div class="sb-info">
-                <div class="sb-name" :title="it.part || it.product?.product_name">{{ it.part || it.product?.product_name || '—' }}</div>
+                <div class="sb-name" :title="getProductName(it)">{{ getProductName(it) }}</div>
                 <div class="sb-oe num">OE {{ it.oe }}</div>
                 <div class="sb-bottom">
                   <span class="sb-brand">{{ it.product?.brand_name }}</span>
@@ -555,16 +577,20 @@ async function openExplosion(it) {
                 class="pcard"
                 :class="{ active: i === activeItemIndex }"
               >
+                <!-- 左侧竖线装饰 -->
+                <div class="pcard-accent"></div>
                 <!-- 右侧：编号徽章 -->
                 <div class="pcard-badge">#{{ (i+1).toString().padStart(2,'0') }}</div>
 
                 <!-- 内容 -->
                 <div class="pcard-body">
-                  <!-- === 大标题区：名称+OE 一起，4S售价独立 === -->
+                  <!-- === 头部：OE号+产品名，右侧4S售价 === -->
                   <div class="pcard-head">
                     <div class="pcard-title-wrap">
-                      <h3 class="pcard-title">{{ it.part || it.product?.product_name || '—' }}</h3>
-                      <span class="pcard-oe-num num">{{ it.oe || '—' }}</span>
+                      <span class="pcard-oe-num num" v-if="it.oe">{{ it.oe }}</span>
+                      <span class="pcard-oe-sep" v-if="it.oe && hasValidProduct(it) && getProductName(it)">·</span>
+                      <span class="pcard-product-name" v-if="hasValidProduct(it) && getProductName(it)">{{ getProductName(it) }}</span>
+                      <span class="pcard-not-found" v-else-if="!hasValidProduct(it)">找不到产品</span>
                     </div>
                     <div class="pcard-price">
                       <span class="pp-label num">4S销售价</span>
@@ -572,47 +598,46 @@ async function openExplosion(it) {
                     </div>
                   </div>
 
-                  <!-- === 品牌详情区 === -->
+                  <!-- === 品牌详情表格（有有效产品数据时才显示） === -->
                   <div class="pcard-detail">
-                    <!-- 每个品牌 child 一行 -->
-                    <div class="pd-brands">
-                      <div v-for="(c, ci) in (it.product?.child || [])" :key="ci" class="pd-brand">
-                        <div class="pd-brand-head">
+                    <div class="pd-table" v-if="hasValidProduct(it) && it.product?.child?.length">
+                      <!-- 表头 -->
+                      <div class="pd-table-head">
+                        <div class="pd-col pd-col-brand">渠道品牌</div>
+                        <div class="pd-col pd-col-cost">成本价</div>
+                        <div class="pd-col pd-col-retail">开票价</div>
+                        <div class="pd-col pd-col-stock">库存</div>
+                      </div>
+                      <!-- 每个品牌一行 -->
+                      <div v-for="(c, ci) in (it.product?.child || [])" :key="ci" class="pd-table-row">
+                        <div class="pd-col pd-col-brand">
                           <span v-if="c.oe" class="pd-brand-oe num">{{ c.oe }}</span>
                           <span class="pd-brand-name" :class="{
                             red: (c.brand_name || '').includes('原厂'),
                             orange: (c.brand_name || '').includes('马勒')
                           }">{{ c.brand_name || `渠道${ci+1}` }}</span>
+                          <span v-if="c.quote_product_remark" class="pd-spec-tag">{{ c.quote_product_remark }}</span>
                         </div>
-
-                        <!-- 商品备注（红色标签，没有就不显示） -->
-                        <div class="pd-spec-row" v-if="c.quote_product_remark">
-                          <span class="pd-spec-tag">{{ c.quote_product_remark }}</span>
+                        <div class="pd-col pd-col-cost num">{{ c.cost_price || '—' }}</div>
+                        <div class="pd-col pd-col-retail pd-col-editable">
+                          <input
+                            class="pd-stat-input num"
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            v-model.number="c.retail_price"
+                            @blur="onRetailEdit(it, c)"
+                            @keyup.enter="$event.target.blur()"
+                          />
                         </div>
-
-                        <div class="pd-brand-stats">
-                          <div class="pd-stat">
-                            <div class="pd-stat-label">成本价</div>
-                            <div class="pd-stat-value num">{{ c.cost_price || '—' }}</div>
-                          </div>
-                          <div class="pd-stat pd-stat-editable">
-                            <div class="pd-stat-label">开思价</div>
-                            <input
-                              class="pd-stat-input num"
-                              type="number"
-                              min="0"
-                              step="0.01"
-                              v-model.number="c.retail_price"
-                              @blur="onRetailEdit(it, c)"
-                              @keyup.enter="$event.target.blur()"
-                            />
-                          </div>
-                          <div class="pd-stat">
-                            <div class="pd-stat-label">库存</div>
-                            <div class="pd-stat-value num">{{ c.stock != null ? c.stock : '—' }}</div>
-                          </div>
-                        </div>
+                        <div class="pd-col pd-col-stock num">{{ c.stock != null ? c.stock : '—' }}</div>
                       </div>
+                    </div>
+
+                    <!-- 找不到产品时显示提示 -->
+                    <div class="pd-not-found" v-else-if="!hasValidProduct(it)">
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6"/><path d="M8 11h6"/></svg>
+                      找不到产品
                     </div>
 
                     <!-- 手动报价区 -->
@@ -1150,170 +1175,193 @@ async function openExplosion(it) {
 /* ===== 商品卡片列表 ===== */
 .cards {
   display: flex; flex-direction: column;
-  gap: 14px;
-  padding: 16px;
+  gap: 1px;
+  padding: 0;
+  background: var(--c-border);
 }
 
 .pcard {
   position: relative;
   background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  border-radius: 10px;
-  padding: 16px;
-  transition: all 0.15s;
-  box-shadow: 0 1px 2px rgba(14,28,61,0.03);
+  padding: 20px 24px 18px;
+  padding-left: 32px;
+  transition: background 0.15s;
 }
 .pcard:hover {
-  border-color: var(--c-border-strong);
-  box-shadow: 0 2px 12px rgba(14,28,61,0.08);
+  background: #FCFDFE;
 }
 .pcard.active {
-  border-color: var(--c-primary);
-  box-shadow: 0 0 0 2px var(--c-primary-glow), 0 4px 16px rgba(232,32,22,0.12);
+  background: #FAFBFD;
+}
+
+/* 左侧竖线装饰 */
+.pcard-accent {
+  position: absolute;
+  left: 16px;
+  top: 20px;
+  bottom: 20px;
+  width: 2px;
+  background: linear-gradient(180deg, var(--c-primary) 0%, rgba(232,32,22,0.25) 100%);
+  border-radius: 2px;
+}
+.pcard.active .pcard-accent {
+  background: var(--c-primary);
+  box-shadow: 0 0 8px var(--c-primary-glow);
 }
 
 .pcard-badge {
   position: absolute;
-  top: 12px; right: 14px;
-  padding: 3px 8px;
-  font-size: 10px; font-family: var(--f-num); font-weight: 700;
-  color: var(--c-text-muted);
-  background: var(--c-bg);
-  border: 1px solid var(--c-border);
-  border-radius: 5px;
+  top: 16px; right: 20px;
+  padding: 3px 10px;
+  font-size: 11px; font-family: var(--f-num); font-weight: 700;
+  color: var(--c-primary);
+  background: var(--c-primary-soft);
+  border-radius: 4px;
+  letter-spacing: 0.5px;
 }
 
-/* ===== 大标题区 ===== */
-.pcard-body { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+/* ===== 头部区 ===== */
+.pcard-body { min-width: 0; display: flex; flex-direction: column; gap: 14px; }
 
 .pcard-head {
-  display: flex; align-items: center; gap: 20px;
-  padding: 0 60px 12px 0;
-  margin-bottom: 2px;
-  border-bottom: 1px solid var(--c-border);
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 20px;
+  padding-right: 50px; /* 为 badge 留空间 */
   white-space: nowrap;
 }
 .pcard-title-wrap {
   flex: 1; min-width: 0;
-  display: flex; align-items: baseline; gap: 10px;
+  display: flex; align-items: baseline; gap: 8px;
   overflow: hidden;
 }
-.pcard-title {
-  font-size: 18px; font-weight: 700;
+.pcard-oe-num {
+  font-size: 15px; font-weight: 700;
   color: var(--c-text);
-  line-height: 1.3;
+  letter-spacing: 0.5px;
+}
+.pcard-oe-sep {
+  color: var(--c-text-muted);
+  font-size: 14px;
+}
+.pcard-product-name {
+  font-size: 14px; font-weight: 500;
+  color: var(--c-text-sub);
   overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap;
 }
-.pcard-oe-num {
-  font-size: 13px; font-weight: 600;
-  color: var(--c-text-muted);
-  flex-shrink: 0;
-}
 .pcard-price {
-  display: flex; align-items: baseline; gap: 6px;
+  display: flex; align-items: baseline; gap: 8px;
   flex-shrink: 0;
 }
 .pp-label {
-  font-size: 20px; font-weight: 700;
-  color: var(--c-text);
+  font-size: 11px; font-weight: 500;
+  color: var(--c-text-muted);
   letter-spacing: 0.5px;
 }
 .pp-value {
-  font-size: 20px; font-weight: 700;
+  font-size: 18px; font-weight: 700;
   color: var(--c-text);
 }
 
-/* ===== 品牌详情区 ===== */
+/* ===== 品牌详情表格 ===== */
 .pcard-detail {
-  display: flex; flex-direction: column; gap: 10px;
+  display: flex; flex-direction: column; gap: 12px;
 }
 
-/* 品牌列表 */
-.pd-brands {
-  display: flex; flex-direction: column; gap: 8px;
-}
-
-.pd-brand {
+/* 表格容器 */
+.pd-table {
   border: 1px solid var(--c-border);
-  border-radius: 8px;
-  padding: 12px 14px;
-  transition: border-color 0.15s;
+  border-radius: 6px;
+  overflow: hidden;
 }
-.pd-brand:hover {
-  border-color: var(--c-border-strong);
+.pd-table-head {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr 0.8fr;
+  background: var(--c-bg);
+  border-bottom: 1px solid var(--c-border);
 }
+.pd-table-head .pd-col {
+  padding: 10px 14px;
+  font-size: 11px; font-weight: 600;
+  color: var(--c-text-muted);
+  letter-spacing: 0.3px;
+  text-transform: none;
+}
+.pd-table-row {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr 0.8fr;
+  border-bottom: 1px solid var(--c-border);
+  transition: background 0.15s;
+}
+.pd-table-row:last-child { border-bottom: none; }
+.pd-table-row:hover { background: var(--c-panel); }
+.pd-col {
+  padding: 10px 14px;
+  font-size: 13px;
+  display: flex; align-items: center; gap: 6px;
+}
+.pd-col-cost, .pd-col-stock { justify-content: flex-start; }
+.pd-col-retail { justify-content: flex-start; }
+.pd-col-editable { padding: 4px 14px; }
 
-.pd-brand-head {
-  display: flex; align-items: center; gap: 10px;
-  margin-bottom: 4px;
-}
 .pd-brand-oe {
-  font-size: 14px; font-weight: 600;
-  color: var(--c-text-sub);
-  letter-spacing: 0.5px;
+  font-size: 11px; font-weight: 500;
+  color: var(--c-text-muted);
 }
 .pd-brand-name {
-  font-size: 14px; font-weight: 600;
+  font-size: 13px; font-weight: 500;
   color: var(--c-text);
 }
-.pd-brand-name.red { color: var(--c-primary); }
-.pd-brand-name.orange { color: #C2410C; }
+.pd-brand-name.red { color: var(--c-primary); font-weight: 600; }
+.pd-brand-name.orange { color: #C2410C; font-weight: 600; }
 
-/* 规格行（每个品牌独立） */
-.pd-spec-row {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
-  margin-bottom: 10px;
-  font-size: 11px;
-}
+/* 规格标签 */
 .pd-spec-tag {
-  font-size: 11px; font-weight: 500;
-  padding: 2px 10px; border-radius: 4px;
+  font-size: 10px; font-weight: 500;
+  padding: 1px 8px; border-radius: 3px;
   background: var(--c-primary-soft);
   color: var(--c-primary);
 }
 
-.pd-brand-stats {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 4px;
-}
-.pd-stat {
-  display: flex; flex-direction: column; gap: 3px;
-  padding: 6px 10px;
+/* 找不到产品提示 */
+.pd-not-found {
+  display: flex; align-items: center; gap: 8px;
+  padding: 20px 14px;
+  justify-content: center;
+  font-size: 13px; font-weight: 500;
+  color: var(--c-text-muted);
   background: var(--c-bg);
+  border: 1px dashed var(--c-border);
   border-radius: 6px;
-  text-align: center;
 }
-.pd-stat-label {
-  font-size: 9px; font-weight: 500;
-  letter-spacing: 0.5px; text-transform: uppercase;
+.pd-not-found svg { color: var(--c-text-muted); flex-shrink: 0; }
+
+/* 头部找不到产品文字 */
+.pcard-not-found {
+  font-size: 13px; font-weight: 500;
   color: var(--c-text-muted);
 }
-.pd-stat-value {
-  font-family: var(--f-num);
-  font-size: 13px; font-weight: 700;
-  color: var(--c-text);
-}
-.pd-stat-editable {
-  position: relative;
-}
+
 .pd-stat-input {
   font-family: var(--f-num);
-  font-size: 13px; font-weight: 700;
+  font-size: 13px; font-weight: 600;
   color: var(--c-text);
   background: transparent;
-  border: none;
-  border-bottom: 1px dashed var(--c-border);
+  border: 1px solid transparent;
+  border-bottom: 1px dashed var(--c-border-strong);
+  border-radius: 3px;
   width: 100%;
-  text-align: center;
-  padding: 2px 0;
+  padding: 4px 6px;
   outline: none;
-  transition: border-color .15s, color .15s;
+  transition: border-color 0.15s, background 0.15s;
+}
+.pd-stat-input:hover {
+  background: var(--c-bg);
 }
 .pd-stat-input:focus {
-  border-bottom-color: var(--c-primary);
+  border-color: var(--c-primary);
   border-bottom-style: solid;
+  background: var(--c-primary-soft);
   color: var(--c-primary);
 }
 .pd-stat-input::-webkit-outer-spin-button,
@@ -1325,9 +1373,8 @@ async function openExplosion(it) {
 
 /* ===== 手动报价区 ===== */
 .pd-manual {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px dashed var(--c-border-strong);
+  padding-top: 12px;
+  margin-top: 4px;
 }
 .pd-manual-head {
   display: flex; justify-content: space-between; align-items: center;
@@ -1335,17 +1382,17 @@ async function openExplosion(it) {
 }
 .pd-manual-title {
   display: inline-flex; align-items: center; gap: 5px;
-  font-size: 11px; font-weight: 600;
-  color: var(--c-text-sub);
+  font-size: 12px; font-weight: 600;
+  color: var(--c-text);
   letter-spacing: 0.3px;
 }
 .pd-manual-title svg { color: var(--c-primary); }
 .pd-manual-add {
   display: inline-flex; align-items: center; gap: 3px;
-  font-size: 11px; font-weight: 500;
-  padding: 3px 10px; border-radius: 4px;
-  border: 1px dashed var(--c-border-strong);
-  background: transparent;
+  font-size: 12px; font-weight: 500;
+  padding: 4px 12px; border-radius: 4px;
+  border: 1px solid var(--c-border-strong);
+  background: var(--c-surface);
   color: var(--c-text-sub);
   cursor: pointer;
   transition: all 0.15s;
@@ -1363,18 +1410,18 @@ async function openExplosion(it) {
 }
 .pd-mq-item {
   display: flex; justify-content: space-between; align-items: center;
-  padding: 5px 10px;
-  background: var(--c-primary-soft);
-  border: 1px solid rgba(232, 32, 22, 0.15);
-  border-radius: 5px;
+  padding: 6px 12px;
+  background: var(--c-bg);
+  border: 1px solid var(--c-border);
+  border-radius: 4px;
   font-size: 12px;
 }
 .pd-mq-content {
-  display: inline-flex; align-items: center; gap: 8px;
+  display: inline-flex; align-items: center; gap: 10px;
   min-width: 0; flex: 1;
 }
 .pd-mq-brand {
-  font-weight: 600;
+  font-weight: 500;
   color: var(--c-text);
 }
 .pd-mq-price {
@@ -1523,6 +1570,22 @@ async function openExplosion(it) {
   .hero { padding: 14px 18px; border-radius: 10px; }
   .hero-title { font-size: 16px; }
   .main { padding: 14px 12px 40px; }
+
+  /* 卡片内边距缩小 */
+  .pcard { padding: 16px 16px 14px; padding-left: 24px; }
+  .pcard-accent { left: 10px; top: 16px; bottom: 16px; }
+  .pcard-head { flex-wrap: wrap; gap: 8px; }
+  .pcard-price { width: 100%; justify-content: flex-end; }
+
+  /* 表格横向滚动 */
+  .pcard-detail { overflow-x: auto; }
+  .pd-table { min-width: 480px; }
+  .pd-table-head, .pd-table-row {
+    grid-template-columns: 1.5fr 1fr 1fr 0.8fr;
+  }
+
+  /* 手动报价表单自适应 */
+  .pd-mq-row { grid-template-columns: 1fr; }
 }
 
 /* ===== 爆炸图弹窗 ===== */
